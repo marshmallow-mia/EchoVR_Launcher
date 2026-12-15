@@ -816,8 +816,8 @@ fn update_options(d: &mut Dashboard, kit: &mut Kit, x: f32, y: f32, w: f32) -> f
         kit,
         "tray",
         &mut d.state.tray,
-        "Check for updates when closed",
-        "While the launcher is closed, its icon in the tray keeps checking for updates; click it to open the launcher.",
+        "Keep the tray icon when closed",
+        "While the launcher is closed, its icon in the tray keeps checking for updates; click it to open the launcher. Off, closing the launcher quits it fully.",
         x,
         y,
         w,
@@ -848,7 +848,7 @@ fn update_options(d: &mut Dashboard, kit: &mut Kit, x: f32, y: f32, w: f32) -> f
         y,
         w,
         d.state.tray,
-        "Needs \"Check for updates when closed\"",
+        "Needs \"Keep the tray icon when closed\"",
     );
     if flipped && !d.demo {
         match tray::set_autostart(login) {
