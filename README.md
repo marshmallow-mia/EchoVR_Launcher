@@ -1,9 +1,9 @@
 # Echo VR Launcher
 
-Installs, updates and starts Echo VR on PC (Windows, Linux), and plays it on the
+Installs, updates and starts Echo VR on PC (Windows, Linux) and Quest, and plays it on the
 community's servers (EchoVRCE): PLAY on the Play page, with what's going on and your
 friends to join on the right; the live servers, your match and invites on the Servers
-page; mods on the Mods page. Echo VR on Quest is coming soon.
+page; mods on the Mods page.
 
 Download it from the [releases](https://github.com/marshmallow-mia/EchoVR_Launcher/releases).
 On Windows, `-windows-setup.exe` installs it for you (no administrator rights: into

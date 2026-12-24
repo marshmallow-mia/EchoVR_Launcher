@@ -414,7 +414,7 @@ pub fn mock_news() -> News {
         slots: Slots {
             main: Some(NewsItem {
                 title: "Welcome".into(),
-                body: "Your launcher for Echo VR on PC (Quest is coming soon).\n\n\
+                body: "Your launcher for Echo VR on PC and Quest.\n\n\
                        - Install, update and play from one place\n\
                        - Friends, servers and matches to join, on the left\n\
                        - Server status and this week's best on the right"

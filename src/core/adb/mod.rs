@@ -144,6 +144,17 @@ fn target_serial() -> Option<String> {
 
 /// Runs `adb <args...>` through the trace.
 pub fn exec(args: &[&str]) -> AdbResult {
+    run(args, true)
+}
+
+/// Reads the headset's file `remote`, whose contents never go into the log (a key).
+pub fn read_private(remote: &str) -> Option<String> {
+    let r = run(&["exec-out", &format!("cat '{remote}'")], false);
+    r.success().then_some(r.output)
+}
+
+/// [`exec`]; with `show` off, the trace says how much came back instead of what.
+fn run(args: &[&str], show: bool) -> AdbResult {
     let bin = match bundle::binary() {
         Ok(b) => b,
         Err(e) => {
@@ -171,7 +182,9 @@ pub fn exec(args: &[&str]) -> AdbResult {
     };
     let ms = out.duration.as_millis();
     tracing::info!("adb[{id}] < exit={:?} in {ms}ms", out.code);
-    let body = if out.success() {
+    let body = if !show {
+        format!("({} bytes, not shown)", output.len())
+    } else if out.success() {
         crate::core::process::excerpt(&output)
     } else {
         crate::core::process::normalize(&output)
@@ -218,6 +231,18 @@ fn after_run(id: u64, sub: &str, output: &str) {
 /// device's `sh` splits it.
 pub fn shell(script: &str) -> AdbResult {
     exec(&["shell", script])
+}
+
+/// Pushes a local file to an absolute remote *file* path.
+pub fn push_file(local: &Path, remote: &str) -> bool {
+    let local = local.to_string_lossy();
+    let r = exec(&["push", &local, remote]);
+    r.success() && pushed_data(&r.output)
+}
+
+/// True when adb's push summary reports a transfer.
+pub fn pushed_data(output: &str) -> bool {
+    output.contains("bytes") && !output.contains("0 files pushed")
 }
 
 /// Pulls the `remotes` into the folder `local` in one call, keeping their times (`-a`:
@@ -339,5 +364,14 @@ mod tests {
         let other = diagnose("adb: error: failed to stat").unwrap();
         assert!(!is_identity_problem(other));
         assert_eq!(diagnose("Success"), None);
+    }
+
+    #[test]
+    fn push_summary() {
+        assert!(pushed_data(
+            "_data.zip: 1 file pushed, 0 skipped. 38.2 MB/s (123 bytes in 0.1s)"
+        ));
+        assert!(!pushed_data("adb: error: failed to copy"));
+        assert!(!pushed_data("0 files pushed. 123 bytes"));
     }
 }

@@ -1,6 +1,7 @@
 //! Everything that is not UI: downloads, adb, updates, OS integration.
 
 pub mod adb;
+pub mod apk;
 pub mod cache;
 pub mod desktop_notify;
 pub mod download;

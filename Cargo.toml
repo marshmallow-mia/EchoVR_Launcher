@@ -39,6 +39,10 @@ open = "5.4.4"
 openh264 = "0.9.8"
 rand = "0.10.3"
 rfd = "0.17.2"
+# Echo VR for the Quest is patched and signed here (core::apk): the headset's RSA key, and
+# the certificate Android knows an app's signer by.
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15", "std"] }
+x509-cert = { version = "0.3.2", default-features = false, features = ["builder", "pem", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"

@@ -134,6 +134,8 @@ enum Main {
     Install(Box<VersionEntry>),
     QuestConnect,
     QuestPlay,
+    /// Asks, then puts Echo VR onto the headset.
+    QuestInstall,
     Nothing,
 }
 
@@ -144,6 +146,7 @@ enum SideAct {
     UpdatePc(Box<InstalledVersion>),
     Help(&'static str),
     QuestCheck,
+    QuestInstall,
     Nothing,
 }
 
@@ -437,20 +440,26 @@ fn pc_hero(d: &mut Dashboard) -> Hero {
     h
 }
 
+/// What Echo VR on the Quest is, on the hero.
+const QUEST_NOTES: &str =
+    "The original Echo VR with EVR-Runtime, for EchoVRCE. Get its updates in the game, under UPDATES.";
+
 fn quest_hero(d: &mut Dashboard) -> Hero {
     let mut h = Hero::new();
     let status = d.quest_conn.status;
     let ready = status == Some(Status::Ready);
     let installed = ready && d.quest_info.as_ref().is_some_and(|i| i.installed);
+    let outdated = installed && d.quest_info.as_ref().is_some_and(|i| i.outdated());
     let quest_job = d.busy_with(&[Res::Quest]);
     let busy = d.quest_conn.checking || d.quest_busy || quest_job.is_some();
     h.chips.push(match (ready, installed) {
+        (true, true) if outdated => ("Update available", design::QUEST_ON),
         (true, true) => ("Installed", design::QUEST_ON),
-        (true, false) => ("Coming soon", design::QUEST_OFF),
+        (true, false) => ("Not installed", design::QUEST_OFF),
         _ => d.quest_chip(),
     });
     h.name = hero_name("Echo VR (Quest)", h.logo);
-    h.notes = crate::core::launcher::quest::INSTALL_UNAVAILABLE.into();
+    h.notes = QUEST_NOTES.into();
     h.line.parts = play::quest_info(d);
     let busy_tip = quest_job.unwrap_or_else(|| "Wait a moment".into());
     if !ready {
@@ -470,9 +479,12 @@ fn quest_hero(d: &mut Dashboard) -> Hero {
         (h.side_act, h.side_enabled) = (SideAct::Help(url), true);
         h.side_tip = "How to turn on developer mode and USB debugging".into();
     } else if !installed {
-        (h.face, h.main, h.enabled, h.grey) =
-            (Face::Label("COMING SOON"), Main::Nothing, false, true);
-        h.tip = crate::core::launcher::quest::INSTALL_UNAVAILABLE.into();
+        (h.main, h.enabled) = (Main::QuestInstall, !busy);
+        h.tip = if busy {
+            busy_tip.clone()
+        } else {
+            "Put Echo VR on your Quest".into()
+        };
         h.side = Side::Blue {
             icon: Icon::Refresh,
             label: "Check again",
@@ -491,18 +503,22 @@ fn quest_hero(d: &mut Dashboard) -> Hero {
         } else {
             "Start Echo VR on your Quest".into()
         };
-        h.side = Side::Blue {
-            icon: Icon::Refresh,
-            label: "Check again",
-            ready: false,
-        };
-        (h.side_act, h.side_enabled) = (SideAct::QuestCheck, !busy);
-        h.side_tip = if busy {
-            busy_tip
+        let (icon, label, act, tip) = if outdated {
+            let tip = play::OLD_QUEST_TIP;
+            (Icon::Download, "Update now", SideAct::QuestInstall, tip)
         } else {
-            "Look at the headset again".into()
+            let tip = "Look at the headset again";
+            (Icon::Refresh, "Check again", SideAct::QuestCheck, tip)
         };
+        h.side = Side::Blue {
+            icon,
+            label,
+            ready: outdated,
+        };
+        (h.side_act, h.side_enabled) = (act, !busy);
+        h.side_tip = if busy { busy_tip } else { tip.into() };
     }
+    h.show_job(hero::job_view(d, setup::QUEST_JOB));
     h
 }
 
@@ -513,6 +529,7 @@ fn do_main(d: &mut Dashboard, ctx: &egui::Context, main: Main) {
         }
         Main::QuestConnect => d.check_quest(ctx, true),
         Main::QuestPlay => play::play_quest(d, ctx),
+        Main::QuestInstall => d.overlay = Some(setup::Overlay::QuestInstall),
         Main::Nothing => {}
     }
 }
@@ -523,6 +540,7 @@ fn do_side(d: &mut Dashboard, ctx: &egui::Context, act: SideAct) {
         SideAct::UpdatePc(v) => versions::update(d, ctx, *v),
         SideAct::Help(url) => platform::open_url(url),
         SideAct::QuestCheck => d.check_quest(ctx, true),
+        SideAct::QuestInstall => d.overlay = Some(setup::Overlay::QuestInstall),
         SideAct::Nothing => {}
     }
 }
@@ -726,7 +744,7 @@ fn how_it_works(kit: &mut Kit, r: Dr) {
         w,
         "1 · Turn on developer mode for your Quest in the Meta Horizon app.\n\n\
          2 · Plug the Quest into this PC by USB and allow USB debugging in the headset. With ADB over the network on (or a headset Find lists), Wi-Fi does it too.\n\n\
-         3 · Quest installs and updates are coming soon. If Echo VR is already installed on your headset, you can start, stop, and save logs from here.",
+         3 · Press INSTALL. The game data is about 1 GB, so leave the headset connected until it's done. Later updates are in the game, under UPDATES.",
         15.8,
         design::TEXT,
         dz(18.0),

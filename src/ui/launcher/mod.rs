@@ -231,6 +231,8 @@ enum JobResult {
     ModsChanged(String),
     /// EchoXR Hands is installed: it's on now (and EchoXR, which it needs, on Windows).
     HandsInstalled,
+    /// Echo VR is on the Quest.
+    QuestReady(quest::Done),
     /// Parts of the launcher's things were uninstalled.
     Uninstalled(crate::core::uninstall::Outcome),
     /// Version (its id)'s folder is deleted: it leaves the library.
@@ -524,6 +526,8 @@ enum JobKind {
     Install,
     /// Checking an installed version's files and fetching the broken ones again.
     Reinstall,
+    /// Putting Echo VR onto the Quest, or over the one there.
+    QuestInstall,
     Update,
     Verify,
     Revive,
@@ -638,6 +642,12 @@ pub enum SnapVariant {
     QuestSide,
     /// The Quest side, a headset without Echo VR.
     QuestFresh,
+    /// The Quest side, an older Echo VR on the headset, without EVR-Runtime.
+    QuestOld,
+    /// The card before Echo VR goes onto the Quest, over an older one.
+    QuestAsk,
+    /// The Quest side, Echo VR being put on the headset.
+    QuestInstalling,
     /// The Quest side's Headsets list: USB, network, unauthorized and ADB-only finds.
     QuestHeadsets,
     /// The Quest side, Echo VR running on the headset (seen through its API).
@@ -1896,7 +1906,9 @@ impl Dashboard {
         self.quest_info = Some(QuestInfo {
             device: Some("Meta Quest 3 (2G0YC5ZF8R0123)".into()),
             installed: true,
-            version_code: Some(60200999),
+            version_code: Some(4987566),
+            evr: true,
+            evr_version: Some("1.0.1".into()),
             wifi_ip: Some(std::net::Ipv4Addr::new(192, 168, 178, 45)),
             over_network: false,
             profiles: vec![
@@ -2382,6 +2394,30 @@ impl Dashboard {
                     name: "adb-340YC10G9X0789-AbCdEf".into(),
                     addr: std::net::SocketAddrV4::new(ip(90), 37199),
                 }];
+            }
+            Some(v @ (SnapVariant::QuestOld | SnapVariant::QuestAsk)) => {
+                self.platform = Platform::Quest;
+                if let Some(i) = &mut self.quest_info {
+                    (i.evr, i.evr_version) = (false, None);
+                }
+                if v == SnapVariant::QuestAsk {
+                    self.overlay = Some(setup::Overlay::QuestInstall);
+                }
+            }
+            Some(SnapVariant::QuestInstalling) => {
+                self.platform = Platform::Quest;
+                self.jobs.insert(
+                    setup::QUEST_JOB.into(),
+                    Job {
+                        kind: JobKind::QuestInstall,
+                        res: vec![Res::Quest],
+                        cancellable: true,
+                        title: "Installing Echo VR on your Quest".into(),
+                        label: "Signing Echo VR for your Quest...".into(),
+                        fraction: None,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    },
+                );
             }
             Some(SnapVariant::QuestFresh) => {
                 self.platform = Platform::Quest;
@@ -3130,8 +3166,10 @@ impl Dashboard {
         self.check_catalogs(ctx);
         // Read the headset's version once it is connected.
         let ready = self.quest_conn.status == Some(Status::Ready);
+        // An install has the headset to itself.
+        let installing = self.jobs.contains_key(setup::QUEST_JOB);
         if self.upload_quest == settings::QuestLogsFirst::Wanted {
-            if self.quest_busy {
+            if self.quest_busy || installing {
                 // Not now: the upload goes on without them.
                 self.upload_quest = settings::QuestLogsFirst::Saved;
                 settings::ask_upload(self);
@@ -3145,7 +3183,7 @@ impl Dashboard {
                 });
             }
         }
-        if ready && self.quest_info.is_none() && !self.quest_busy {
+        if ready && self.quest_info.is_none() && !self.quest_busy && !installing {
             self.quest_busy = true;
             self.worker.spawn(ctx, |tx| {
                 let r = crate::core::launcher::quest::info()
@@ -3238,7 +3276,22 @@ impl Dashboard {
                     | JobResult::EventBuildReady
                     | JobResult::LiveRelayReady
             );
+        // Whatever became of it: read what is on the headset now.
+        if id == setup::QUEST_JOB {
+            self.check_quest(ctx, false);
+        }
         match r {
+            JobResult::QuestReady(done) => {
+                self.notify(&format!(
+                    "Echo VR is on your Quest, with EVR-Runtime {}. Have fun!",
+                    done.version
+                ));
+                if !done.settings_back {
+                    self.notify_error(
+                        "Your settings didn't go back onto your Quest. They are kept: Repair tries again",
+                    );
+                }
+            }
             JobResult::Installed(mut v, update_failed) => {
                 crate::core::updates::after_update(&mut v, update_failed.is_none());
                 self.updates.check_soon();
