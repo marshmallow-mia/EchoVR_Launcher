@@ -267,20 +267,16 @@ fn the_relay_account_is_filled_in_by_the_launcher() {
 }
 
 #[test]
-fn rust_server_host_plugin_is_signed_and_enforces_ui_constraints() {
+fn rust_server_host_plugin_enforces_ui_constraints() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/plugins/rust-server-host");
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("rust-server-host");
     std::fs::create_dir_all(&dir).unwrap();
-    for f in ["plugin.json", "plugin.wasm", "plugin.sig", "README.md"] {
+    for f in ["plugin.json", "plugin.wasm", "README.md"] {
         std::fs::copy(src_dir.join(f), dir.join(f)).unwrap();
     }
     let installed = plugins::read_one(&dir).expect("rust-server-host plugin reads cleanly");
     assert_eq!(installed.page.id, "rust-server-host");
-    assert!(
-        installed.first_party,
-        "rust-server-host plugin.sig must verify against PLUGIN_KEYS"
-    );
     assert!(installed.needs.services.contains("server-host"));
 
     let mut granted = Permissions::default();
@@ -288,7 +284,8 @@ fn rust_server_host_plugin_is_signed_and_enforces_ui_constraints() {
     let spec = Spec {
         page: installed.page.clone(),
         dir: installed.dir.clone(),
-        first_party: installed.first_party,
+        // Its release zip is signed (`a_release_is_signed` checks that one).
+        first_party: true,
     };
     let r = started(spec, granted);
     let page = next_page(&r, Duration::from_secs(20)).expect("initial Servers page");
