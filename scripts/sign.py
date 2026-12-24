@@ -2,7 +2,7 @@
 """Signs launcher plugins and the plugins catalogue with the plugins key (Ed25519).
 
   scripts/sign.py plugin <folder> [--zip out.zip]   writes <folder>/plugin.sig
-  scripts/sign.py file <path>                       writes <path>.sig (plugins.v2.json)
+  scripts/sign.py file <path>                       writes <path>.sig (plugins.v3.json, plugins.v2.json)
 
 The key is ~/echovr-signing-key/plugins.key (PEM, kept offline) unless --key names
 another. OpenSSL 3 makes the signatures (`pkeyutl -sign -rawin`); $OPENSSL names it when
