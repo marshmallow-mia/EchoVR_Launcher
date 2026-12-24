@@ -393,10 +393,6 @@ fn download_and_install(
     Ok(ver)
 }
 
-/// The DLLs already in `plugins/` become EVR-Runtime local plugins (`plugins/local/`), with
-/// its dev mode on so they load. Left where they are: the ones the community update ships
-/// (its Update and Verify put them back), EchoXR Hands' (the launcher manages it) and files
-/// that aren't plugins. Returns the files moved.
 /// Renames a loader that isn't EVR-Runtime's to `hid.dll.replaced` (`.replaced.2`, ... when
 /// one is already there), so EVR-Runtime takes its place and nothing of the player's is lost.
 pub fn set_aside_other_loader(bin: &Path) -> Result<PathBuf> {
@@ -412,8 +408,15 @@ pub fn set_aside_other_loader(bin: &Path) -> Result<PathBuf> {
     Ok(to)
 }
 
+/// The DLLs already in `plugins/` become EVR-Runtime local plugins (`plugins/local/`): the
+/// ones the player had on load again, the others go in switched off. EVR-Runtime's dev mode,
+/// which local plugins need, comes on only when one was on: in it a runtime that fails to
+/// start isn't rolled back by itself. Left where they are: the ones the community update
+/// ships (its Update and Verify put them back), EchoXR Hands' (the launcher manages it) and
+/// files that aren't plugins. Returns the files moved.
 pub fn move_plugins_to_local(bin: &Path) -> Vec<String> {
     let root = plugins(bin);
+    let choices = mods::Overlay::read(&mods::notes_for_bin(bin).join(mods::CHOICES));
     let shipped: std::collections::BTreeMap<String, String> =
         std::fs::read_to_string(mods::notes_for_bin(bin).join(mods::SHIPPED_NOTE))
             .ok()
@@ -440,6 +443,7 @@ pub fn move_plugins_to_local(bin: &Path) -> Vec<String> {
         .map(|p| p.file.to_ascii_lowercase())
         .collect();
     let mut moved = Vec::new();
+    let mut any_on = false;
     for file in dlls(&root) {
         if keep(&file) || taken.contains(&file.to_ascii_lowercase()) {
             continue;
@@ -448,15 +452,20 @@ pub fn move_plugins_to_local(bin: &Path) -> Vec<String> {
         if std::fs::read(&from).is_ok_and(|b| mods::is_nevr_binary(&b)) {
             continue;
         }
-        if std::fs::create_dir_all(&dir).is_err() {
+        let on = choices.local_plugin_on(&file);
+        let to = if on { dir.clone() } else { dir.join(DISABLED) };
+        if std::fs::create_dir_all(&to).is_err() {
             break;
         }
-        match std::fs::rename(&from, dir.join(&file)) {
-            Ok(()) => moved.push(file),
+        match std::fs::rename(&from, to.join(&file)) {
+            Ok(()) => {
+                any_on |= on;
+                moved.push(file);
+            }
             Err(e) => tracing::warn!("EVR-Runtime: {file} not moved into plugins/local: {e}"),
         }
     }
-    if !moved.is_empty() {
+    if any_on {
         if let Err(e) = set_dev(bin, true) {
             tracing::warn!("EVR-Runtime: dev mode not turned on for local plugins: {e:#}");
         }
@@ -928,19 +937,29 @@ mod tests {
         ] {
             std::fs::write(root.join(f), b"MZ").unwrap();
         }
+        std::fs::write(root.join("Off.dll"), b"MZ").unwrap();
         std::fs::write(root.join("Old.dll"), b"MZ [NEVR.BOOT]").unwrap();
         std::fs::write(root.join("Mine.txt"), b"settings").unwrap();
         let notes = mods::notes_for_bin(&bin);
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join(mods::SHIPPED_NOTE), r#"{"shipped.dll": "ab"}"#).unwrap();
+        std::fs::write(
+            notes.join(mods::CHOICES),
+            r#"{"local_plugins": true, "overrides": {"off.dll": {"enabled": false}}}"#,
+        )
+        .unwrap();
 
-        assert_eq!(move_plugins_to_local(&bin), vec!["Mine.dll".to_string()]);
+        assert_eq!(
+            move_plugins_to_local(&bin),
+            vec!["Mine.dll".to_string(), "Off.dll".to_string()]
+        );
+        let plugin = |file: &str, enabled| LocalPlugin {
+            file: file.into(),
+            enabled,
+        };
         assert_eq!(
             local_plugins(&bin),
-            vec![LocalPlugin {
-                file: "Mine.dll".into(),
-                enabled: true
-            }]
+            vec![plugin("Mine.dll", true), plugin("Off.dll", false)]
         );
         for f in [
             "NvrAssetPatches.dll",
@@ -955,6 +974,18 @@ mod tests {
         // Nothing left to move: dev mode is left as the player set it.
         set_dev(&bin, false).unwrap();
         assert!(move_plugins_to_local(&bin).is_empty());
+        assert!(!status(&bin).dev);
+    }
+
+    /// A plugin the player never let load stays off, and EVR-Runtime keeps its rollback.
+    #[test]
+    fn plugins_that_were_off_dont_turn_dev_mode_on() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("ready-at-dawn-echo-arena/bin/win10");
+        std::fs::create_dir_all(plugins(&bin)).unwrap();
+        std::fs::write(plugins(&bin).join("Mine.dll"), b"MZ").unwrap();
+        assert_eq!(move_plugins_to_local(&bin), vec!["Mine.dll".to_string()]);
+        assert!(!local_plugins(&bin)[0].enabled);
         assert!(!status(&bin).dev);
     }
 

@@ -362,6 +362,28 @@ impl Overlay {
         }
     }
 
+    /// Whether `file` was loaded: mods on and this one not switched off, and, for one not
+    /// from the catalogue, local plugins on.
+    pub fn local_plugin_on(&self, file: &str) -> bool {
+        let added = self
+            .added()
+            .into_iter()
+            .find(|e| e.file.eq_ignore_ascii_case(file));
+        let listed = added
+            .as_ref()
+            .and_then(|e| e.launcher.as_ref())
+            .is_some_and(|l| l.catalog_id.is_some());
+        let on = match added {
+            Some(e) => e.enabled,
+            None => self
+                .overrides(file)
+                .and_then(|o| o.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+        self.enabled() && on && (listed || self.local_plugins())
+    }
+
     /// The overrides of `file` (matched as the loader matches, ignoring case).
     fn overrides(&self, file: &str) -> Option<&Map<String, Value>> {
         self.0
