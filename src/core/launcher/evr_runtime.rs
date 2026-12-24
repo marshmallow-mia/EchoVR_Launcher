@@ -315,37 +315,24 @@ fn download_and_install(
         } else {
             String::new()
         };
-        let sha_opt = crate::core::http::get_text_opt(&format!("{from}/{ZIP}.sha256{query}"))
-            .ok()
-            .flatten()
-            .and_then(|s| parse_sha256(&s));
-        let zip_url = format!("{from}/{ZIP}{query}");
-        if let Some(sha) = sha_opt {
-            download::fetch_pinned(&zip_url, &dir, ZIP, &sha, cancel, &mut |p| {
+        // Without its checksum a release isn't installed: it is code the game loads.
+        let sha = crate::core::http::get_text(&format!("{from}/{ZIP}.sha256{query}"))
+            .with_context(|| format!("Couldn't read the checksum of EVR-Runtime {t}"))?;
+        let Some(sha) = parse_sha256(&sha) else {
+            bail!("The checksum file of EVR-Runtime {t} isn't a SHA-256.");
+        };
+        download::fetch_pinned(
+            &format!("{from}/{ZIP}{query}"),
+            &dir,
+            ZIP,
+            &sha,
+            cancel,
+            &mut |p| {
                 if let download::Progress::Percent(v) = p {
                     on(Step::Percent(v));
                 }
-            })?
-        } else {
-            let file = format!("evr-runtime-{t}.zip");
-            let _ = std::fs::remove_file(dir.join(&file));
-            download::run(
-                &download::Job {
-                    url: zip_url,
-                    dir: dir.clone(),
-                    filename: file,
-                    use_mirror: false,
-                    extract: false,
-                    sha256: None,
-                },
-                cancel,
-                &mut |p| {
-                    if let download::Progress::Percent(v) = p {
-                        on(Step::Percent(v));
-                    }
-                },
-            )?
-        }
+            },
+        )?
     } else {
         // The beta's base when the devtest release carries one, else stable's: either way the game
         // then updates from the feed `set_beta` wrote.

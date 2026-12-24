@@ -22,6 +22,8 @@ pub struct Release {
     pub tag: String,
     pub asset_updated_at: String,
     pub url: String,
+    /// The zip's SHA-256 as GitHub lists it; empty only for a debug build's local zip.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -98,6 +100,7 @@ pub fn latest() -> Result<Release> {
             tag: "local-test".into(),
             asset_updated_at: String::new(),
             url: p,
+            sha256: String::new(),
         });
     }
     let want = asset_name()?;
@@ -125,10 +128,18 @@ fn parse_latest_json(text: &str, want_asset: &str) -> Result<Release> {
         bail!("Refusing unexpected download address for Echo-RS release");
     }
     let asset_updated_at = asset["updated_at"].as_str().unwrap_or("").to_string();
+    // Without its checksum it isn't offered: it is a program that then runs here.
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .with_context(|| format!("GitHub lists no checksum for Echo-RS {tag}"))?
+        .to_ascii_lowercase();
     Ok(Release {
         tag,
         asset_updated_at,
         url,
+        sha256,
     })
 }
 
@@ -176,6 +187,10 @@ pub fn download(rel: &Release, cancel: &AtomicBool) -> Result<PathBuf> {
     if len == 0 || len > MAX_ZIP {
         let _ = std::fs::remove_file(&dest);
         bail!("Echo-RS release download size ({len} bytes) is invalid.");
+    }
+    if !crate::core::download::sha256_matches(&dest, &rel.sha256) {
+        let _ = std::fs::remove_file(&dest);
+        bail!("Echo-RS didn't download correctly (checksum mismatch). Please try again.");
     }
     Ok(dest)
 }
@@ -297,6 +312,7 @@ mod tests {
             "assets": [{
                 "name": "echo-rust-server-windows.zip",
                 "updated_at": "2026-11-16T02:47:01Z",
+                "digest": "sha256:baedf25f0fc1c4fdc82daa8eff117dc6e7281df9ccf267a05f4f6ee27d5e471f",
                 "browser_download_url": "https://github.com/echo-vrce/Echo-RS/releases/download/v0.6.3/echo-rust-server-windows.zip"
             }]
         }"#;
@@ -309,5 +325,13 @@ mod tests {
             "https://evil.example/",
         );
         assert!(parse_latest_json(&bad, "echo-rust-server-windows.zip").is_err());
+        // No checksum, or not a SHA-256: not installed.
+        for d in ["sha1:abc", "sha256:abc", ""] {
+            let bad = ok.replace(
+                "sha256:baedf25f0fc1c4fdc82daa8eff117dc6e7281df9ccf267a05f4f6ee27d5e471f",
+                d,
+            );
+            assert!(parse_latest_json(&bad, "echo-rust-server-windows.zip").is_err());
+        }
     }
 }
