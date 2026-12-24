@@ -408,7 +408,11 @@ pub fn set_aside_other_loader(bin: &Path) -> Result<PathBuf> {
     Ok(to)
 }
 
-/// The DLLs already in `plugins/` become EVR-Runtime local plugins (`plugins/local/`): the
+/// The export EVR-Runtime starts a local plugin with.
+const START: &[u8] = b"EvrPluginStart";
+
+/// The DLLs in `plugins/` written for EVR-Runtime (they have its [`START`]) become its local
+/// plugins (`plugins/local/`); the others stay, where EchoLoader 2 takes them from. The
 /// ones the player had on load again, the others go in switched off. EVR-Runtime's dev mode,
 /// which local plugins need, comes on only when one was on: in it a runtime that fails to
 /// start isn't rolled back by itself. Left where they are: the ones the community update
@@ -449,7 +453,7 @@ pub fn move_plugins_to_local(bin: &Path) -> Vec<String> {
             continue;
         }
         let from = root.join(&file);
-        if std::fs::read(&from).is_ok_and(|b| mods::is_nevr_binary(&b)) {
+        if !std::fs::read(&from).is_ok_and(|b| mods::contains(&b, START)) {
             continue;
         }
         let on = choices.local_plugin_on(&file);
@@ -929,15 +933,16 @@ mod tests {
             .join("win10");
         let root = plugins(&bin);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Mine.dll"), b"MZ EvrPluginStart").unwrap();
         for f in [
-            "Mine.dll",
+            "Nvr.dll",
             "NvrAssetPatches.dll",
             "Shipped.dll",
             "dbgcore.dll",
         ] {
             std::fs::write(root.join(f), b"MZ").unwrap();
         }
-        std::fs::write(root.join("Off.dll"), b"MZ").unwrap();
+        std::fs::write(root.join("Off.dll"), b"MZ EvrPluginStart").unwrap();
         std::fs::write(root.join("Old.dll"), b"MZ [NEVR.BOOT]").unwrap();
         std::fs::write(root.join("Mine.txt"), b"settings").unwrap();
         let notes = mods::notes_for_bin(&bin);
@@ -962,6 +967,7 @@ mod tests {
             vec![plugin("Mine.dll", true), plugin("Off.dll", false)]
         );
         for f in [
+            "Nvr.dll",
             "NvrAssetPatches.dll",
             "Shipped.dll",
             "dbgcore.dll",
@@ -983,7 +989,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let bin = t.path().join("ready-at-dawn-echo-arena/bin/win10");
         std::fs::create_dir_all(plugins(&bin)).unwrap();
-        std::fs::write(plugins(&bin).join("Mine.dll"), b"MZ").unwrap();
+        std::fs::write(plugins(&bin).join("Mine.dll"), b"MZ EvrPluginStart").unwrap();
         assert_eq!(move_plugins_to_local(&bin), vec!["Mine.dll".to_string()]);
         assert!(!local_plugins(&bin)[0].enabled);
         assert!(!status(&bin).dev);

@@ -108,22 +108,12 @@ fn prepare_inner(state: &LauncherState, v: &InstalledVersion) -> Result<(), Fail
                 tracing::warn!("{}: EVR-Runtime not installed: {e:#}", v.id);
             }
         }
-        // EVR-Runtime, once in place, is the game's only mod loader: EchoLoader 2 is
-        // retired (it loads nothing). Without EVR-Runtime, EchoLoader 2 loads the mods.
-        let runtime = super::evr_runtime::status(&v.bin_dir()).ready();
-        if !runtime {
-            relay::ensure_live_loader(v, false, &cancel, &mut |_| {}).map_err(fail(Part::Mods))?;
-        }
+        // EchoLoader 2 loads the mods beside it: EVR-Runtime starts only plugins written for
+        // it (`EvrPluginStart`), and the catalogue's (Asset Patches, GPU Rating, EchoXR
+        // Hands) have nEVR's plugin interface, which EchoLoader 2 speaks.
+        relay::ensure_live_loader(v, false, &cancel, &mut |_| {}).map_err(fail(Part::Mods))?;
         mods::before_start(v, hands, &mods::Servers::of(state), &state.holds)
             .map_err(fail(Part::Mods))?;
-        if runtime {
-            relay::retire_live_loader(&v.bin_dir()).map_err(fail(Part::Mods))?;
-            if !v.bin_dir().join(mods::SLOT).is_file() && !cfg!(test) {
-                if let Err(e) = mods::ensure_stock_bugsplat(&v.bin_dir(), &cancel, &mut |_| {}) {
-                    tracing::warn!("{}: stock BugSplat64.dll not restored: {e:#}", v.id);
-                }
-            }
-        }
     }
     echoxr(state, v).map_err(fail(Part::EchoXr))
 }

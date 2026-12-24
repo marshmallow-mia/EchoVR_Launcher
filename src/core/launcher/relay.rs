@@ -405,57 +405,7 @@ fn install_live(bin: &Path, loader: Option<&[u8]>, patch: Option<&[u8]>) -> Resu
     }
     write_atomic(&bin.join(LOADER_CONFIG), LIVE_LOADER_CONFIG_JSON.as_bytes())?;
     if let Some(loader) = loader {
-        keep_stock_slot(bin);
         write_atomic(&bin.join(SLOT), loader)?;
-    }
-    Ok(())
-}
-
-/// The game's own crash reporter, kept before EchoLoader 2 takes its slot.
-const STOCK_COPY: &str = "BugSplat64.dll.stock";
-
-/// Keeps the slot's file as [`STOCK_COPY`] when it is the game's own crash reporter.
-fn keep_stock_slot(bin: &Path) {
-    let slot = bin.join(SLOT);
-    if download::sha256_matches(&slot, super::mods::STOCK_SLOT_SHA256)
-        && !download::sha256_matches(&bin.join(STOCK_COPY), super::mods::STOCK_SLOT_SHA256)
-    {
-        if let Err(e) = std::fs::copy(&slot, bin.join(STOCK_COPY)) {
-            tracing::warn!("the game's crash reporter not kept: {e}");
-        }
-    }
-}
-
-/// EVR-Runtime is the game's only mod loader: EchoLoader 2 loads nothing any more. Its
-/// `plugins-active/` loses its DLLs (settings files stay), and the game's own crash
-/// reporter goes back in the slot when a stock copy was kept (else EchoLoader 2 stays
-/// there, with nothing to load).
-pub fn retire_live_loader(bin: &Path) -> Result<()> {
-    let dir = bin.join(LIVE_PLUGINS);
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            let dll = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll"));
-            if dll && p.is_file() {
-                std::fs::remove_file(&p).with_context(|| {
-                    format!("Couldn't take {} out of EchoLoader 2's list. Please close Echo VR and try again.", p.display())
-                })?;
-            }
-        }
-    }
-    let slot = bin.join(SLOT);
-    let stock = bin.join(STOCK_COPY);
-    if !download::sha256_matches(&slot, super::mods::STOCK_SLOT_SHA256)
-        && download::sha256_matches(&stock, super::mods::STOCK_SLOT_SHA256)
-    {
-        let bytes = std::fs::read(&stock).context("read the game's crash reporter")?;
-        write_atomic(&slot, &bytes).context(
-            "Couldn't put the game's crash reporter back. Please close Echo VR and try again.",
-        )?;
-        tracing::info!(
-            "EchoLoader 2 retired: the game's crash reporter is back in {}",
-            bin.display()
-        );
     }
     Ok(())
 }
@@ -661,22 +611,6 @@ pub fn clean_live(v: &InstalledVersion) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retiring_echoloader_empties_its_list_and_keeps_settings() {
-        let t = tempfile::tempdir().unwrap();
-        let bin = t.path();
-        let active = bin.join(LIVE_PLUGINS);
-        std::fs::create_dir_all(&active).unwrap();
-        std::fs::write(active.join("NvrAssetPatches.dll"), b"MZ").unwrap();
-        std::fs::write(active.join("DiscTrajectory.ini"), b"[x]").unwrap();
-        std::fs::write(bin.join(SLOT), b"MZ echoloader").unwrap();
-        retire_live_loader(bin).unwrap();
-        assert!(!active.join("NvrAssetPatches.dll").exists());
-        assert!(active.join("DiscTrajectory.ini").exists());
-        // No stock copy kept: EchoLoader 2 stays in the slot (with nothing to load).
-        assert_eq!(std::fs::read(bin.join(SLOT)).unwrap(), b"MZ echoloader");
-    }
 
     #[test]
     fn syncs_active_mods_and_args_under_echoloader() {

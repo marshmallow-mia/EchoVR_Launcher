@@ -793,7 +793,7 @@ fn loader_card(
                     label,
                     busy.is_none(),
                     busy.unwrap_or(if other {
-                        "Install EVR-Runtime, Echo VR's mod loader, in place of the other hid.dll (kept as hid.dll.replaced); plugins move to its local plugins"
+                        "Install EVR-Runtime, Echo VR's mod loader, in place of the other hid.dll (kept as hid.dll.replaced)"
                     } else {
                         "Install EVR-Runtime into this version now (PLAY also installs it)"
                     }),
@@ -970,7 +970,7 @@ fn loader_text(view: &ModView, ready: bool) -> String {
     };
     match &view.loader {
         _ if !ready => {
-            "EVR-Runtime, Echo VR's mod loader, isn't in this version's folder yet. Press PLAY (or Install EVR-Runtime) to put it in place: another hid.dll there is set aside, and its plugins move to EVR-Runtime's local plugins.".into()
+            "EVR-Runtime, Echo VR's mod loader, isn't in this version's folder yet. Press PLAY (or Install EVR-Runtime) to put it in place: another hid.dll there is set aside.".into()
         }
         Loader::EchoLoader2 if pack.is_some() && view.repacked => format!(
             "An older installer changed this version's game files (EchoCombat's install.bat, as a rule). {} needs them as they shipped, so it stays off: Repair game files checks them and downloads the changed ones again.",
@@ -980,7 +980,7 @@ fn loader_text(view: &ModView, ready: bool) -> String {
             "Mods are off: Echo VR starts with only the required mods.".into()
         }
         Loader::EchoLoader2 | Loader::None => format!(
-            "EVR-Runtime loads the enabled mods below before Echo VR starts and updates itself from the game's UPDATES menu ({channel})."
+            "EVR-Runtime updates itself from the game's UPDATES menu ({channel}). EchoLoader 2, beside it, loads the enabled mods below before Echo VR starts."
         ),
         Loader::Unknown => {
             "BugSplat64.dll here is neither the game's original file nor the launcher's. Press PLAY or Repair game files to replace it.".into()
