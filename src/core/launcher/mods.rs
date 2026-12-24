@@ -1125,6 +1125,25 @@ pub fn slot_loader(bin: &Path) -> Loader {
     loader
 }
 
+/// Sets nEVR's `config.yaml` aside as `config.nevr.yaml` in its folder: nothing reads it any
+/// more, but what the player wrote in it is theirs.
+fn keep_nevr_config(yaml: &Path) {
+    if !yaml.is_file() {
+        return;
+    }
+    let free = (1..)
+        .map(|n| match n {
+            1 => yaml.with_file_name("config.nevr.yaml"),
+            n => yaml.with_file_name(format!("config.nevr.{n}.yaml")),
+        })
+        .find(|p| !p.exists())
+        .expect("a free name");
+    match std::fs::rename(yaml, &free) {
+        Ok(()) => tracing::info!("nEVR's config kept as {}", free.display()),
+        Err(e) => tracing::warn!("nEVR's {} not set aside: {e}", yaml.display()),
+    }
+}
+
 /// Removes leftover nEVR files from `v` (and rescues any non-nEVR plugins/choices from an
 /// older `<data>/nevr/<id>/` folder back into `v`), restoring any `_local/config.json`
 /// that nEVR previously renamed aside.
@@ -1171,6 +1190,10 @@ pub fn purge_nevr(v: &InstalledVersion) {
                         .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()));
                 }
             }
+            let yaml = local.join("config.yaml");
+            if !yaml.exists() {
+                let _ = std::fs::rename(old_home.join("config.yaml"), &yaml);
+            }
             for sub in ["previous-mods", QUARANTINE] {
                 let src = old_home.join(sub);
                 let dst = local.join(sub);
@@ -1215,10 +1238,7 @@ pub fn purge_nevr(v: &InstalledVersion) {
                 let _ = std::fs::remove_file(&p);
             }
         }
-        let yaml = local.join("config.yaml");
-        if yaml.is_file() {
-            let _ = std::fs::remove_file(&yaml);
-        }
+        keep_nevr_config(&local.join("config.yaml"));
         let config = local.join("config.json");
         if !config.exists() {
             for aside in ["config.json.old", "config.json.pre-nevr"] {
@@ -1294,12 +1314,8 @@ pub fn purge_nevr_all(state: &LauncherState) {
     // Remove launcher-placed runtime/config from the OS nEVR root folder.
     let os_nevr_root = dirs::data_local_dir().map(|d| d.join("nevr").join("echovr"));
     if let Some(root) = os_nevr_root.filter(|p| p.is_dir()) {
-        for f in [
-            NEVR_RUNTIME,
-            "nevr-root.json",
-            "config.yaml",
-            ".credentials.json",
-        ] {
+        keep_nevr_config(&root.join("config.yaml"));
+        for f in [NEVR_RUNTIME, "nevr-root.json", ".credentials.json"] {
             let p = root.join(f);
             if p.is_file() {
                 let _ = std::fs::remove_file(&p);
@@ -4073,6 +4089,10 @@ pub(crate) mod tests {
         assert!(!bin.join("BugSplat64.nevr.dll").exists());
         assert!(!bin.join("nevr-root").exists());
         assert!(!local.join("config.yaml").exists());
+        assert_eq!(
+            std::fs::read_to_string(local.join("config.nevr.yaml")).unwrap(),
+            "plugins: []\n"
+        );
         assert!(!local.join(".credentials.json").exists());
         assert!(!local.join("config.json.old").exists());
         assert_eq!(
