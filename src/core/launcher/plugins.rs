@@ -500,7 +500,9 @@ pub fn launcher_context(state: &LauncherState) -> Value {
         // What this launcher can do for a plugin, so one can say when it needs a newer one.
         // form: settings forms on the page; presets: the presets card; echoxr_settings: an
         // `echoxr` store is kept beside EchoXR in every version; code: schema 2 plugins.
-        "features": {"server": true, "echorelay": true, "host": true, "form": true, "presets": true, "echoxr_settings": true, "code": true},
+        // host: the step that set up a nEVR game server, gone with nEVR (a plugin that asks
+        // for it can say so instead of failing on an unknown step).
+        "features": {"server": true, "echorelay": true, "host": false, "form": true, "presets": true, "echoxr_settings": true, "code": true},
     })
 }
 
