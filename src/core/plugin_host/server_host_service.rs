@@ -7,11 +7,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::core::echovrce::{self as vrce, Poll};
 use crate::core::server_host::{
     self as sh, autostart, doctor, notify, replays, status, supervisor, updater, BackendState,
     CheatChecks, Config, ModeChoice, SignIn,
@@ -83,8 +81,6 @@ pub fn clear_console() {
 
 #[derive(Default)]
 struct Flows {
-    sign_in_state: Value,
-    sign_in_cancel: Option<Arc<AtomicBool>>,
     replay_state: Value,
     replay_cancel: Option<Arc<AtomicBool>>,
 }
@@ -93,21 +89,10 @@ fn flows() -> &'static Mutex<Flows> {
     static F: OnceLock<Mutex<Flows>> = OnceLock::new();
     F.get_or_init(|| {
         Mutex::new(Flows {
-            sign_in_state: json!({ "kind": "idle" }),
-            sign_in_cancel: None,
             replay_state: json!({ "kind": "idle" }),
             replay_cancel: None,
         })
     })
-}
-
-fn cancel_sign_in() {
-    if let Ok(mut f) = flows().lock() {
-        if let Some(c) = f.sign_in_cancel.take() {
-            c.store(true, Ordering::Relaxed);
-        }
-        f.sign_in_state = json!({ "kind": "idle" });
-    }
 }
 
 fn cancel_replay_link() {
@@ -128,13 +113,12 @@ fn state_json() -> Value {
     let supervisor_alive = supervisor::alive();
     let sup = status::read_supervisor();
     let live = status::read_live();
-    let account = sh::account_on_file();
     let guilds = sh::guilds_on_file().unwrap_or_default();
     let replay_linked = replays::load_key().map(|l| l.user);
     let autostart_on = autostart::on();
-    let problems = cfg.problems(binary_present, account.is_some());
+    let problems = cfg.problems(binary_present);
 
-    let backend_state = match cfg.parse_backend(account.is_some()) {
+    let backend_state = match cfg.parse_backend() {
         BackendState::Empty => json!({ "kind": "empty", "detail": "" }),
         BackendState::Ok(u) => json!({ "kind": "ok", "detail": sh::redact(&u) }),
         BackendState::Bad(e) => json!({ "kind": "bad", "detail": e }),
@@ -168,10 +152,10 @@ fn state_json() -> Value {
         })
     });
 
-    let (sign_in_flow, replay_link_flow) = flows()
+    let replay_link_flow = flows()
         .lock()
-        .map(|f| (f.sign_in_state.clone(), f.replay_state.clone()))
-        .unwrap_or_else(|_| (json!({ "kind": "idle" }), json!({ "kind": "idle" })));
+        .map(|f| f.replay_state.clone())
+        .unwrap_or_else(|_| json!({ "kind": "idle" }));
 
     json!({
         "cfg": cfg,
@@ -186,7 +170,9 @@ fn state_json() -> Value {
         "supervisor": sup,
         "supervisor_alive": supervisor_alive,
         "live": live_json,
-        "account": account,
+        "account": cfg.account().map(|id| json!({ "username": "", "discord_id": id })),
+        "has_password": !cfg.password.is_empty(),
+        "launcher_discord_id": sh::launcher_discord_id(),
         "guilds": guilds,
         "autostart": autostart_on,
         "replay_linked": replay_linked,
@@ -194,7 +180,6 @@ fn state_json() -> Value {
         "logs_dir": sh::logs_dir().display().to_string(),
         "problems": problems,
         "platform": std::env::consts::OS,
-        "sign_in_flow": sign_in_flow,
         "replay_link_flow": replay_link_flow,
     })
 }
@@ -210,6 +195,9 @@ fn apply_config_patch(cfg: &mut Config, patch: &Value) {
             "builtin" => SignIn::Builtin,
             _ => SignIn::Discord,
         };
+    }
+    if let Some(s) = m.get("discord_id").and_then(Value::as_str) {
+        cfg.discord_id = s.trim().to_string();
     }
     if let Some(s) = m.get("builtin_bind").and_then(Value::as_str) {
         cfg.builtin_bind = s.trim().to_string();
@@ -360,7 +348,11 @@ pub fn call(
                 .ok_or_else(|| "missing secret field".to_string())?;
             let value = secrets
                 .get(field)
-                .map(|s| s.trim().to_string())
+                .map(|s| match field {
+                    // A password is what was typed, spaces and all.
+                    "password" => s.clone(),
+                    _ => s.trim().to_string(),
+                })
                 .unwrap_or_default();
             if value.is_empty() {
                 return Err("Nothing was typed into the field yet.".into());
@@ -368,6 +360,17 @@ pub fn call(
             let mut cfg = Config::load();
             match field {
                 "config_json" => cfg.config_json = value,
+                "password" => {
+                    if cfg.discord_id.trim().is_empty() {
+                        cfg.discord_id = sh::launcher_discord_id().unwrap_or_default();
+                    }
+                    if crate::core::echovrce::discord_id(&cfg.discord_id).is_none() {
+                        return Err(
+                            "Enter your Discord ID first: a number of 17 to 20 digits.".into()
+                        );
+                    }
+                    cfg.password = value;
+                }
                 "webhook" => {
                     if !notify::is_webhook(&value) {
                         return Err(
@@ -390,6 +393,7 @@ pub fn call(
             let mut cfg = Config::load();
             match field {
                 "config_json" => cfg.config_json.clear(),
+                "password" => cfg.password.clear(),
                 "webhook" => cfg.alerts.webhook.clear(),
                 other => return Err(format!("unknown secret field {other:?}")),
             }
@@ -425,12 +429,7 @@ pub fn call(
             Ok(state_json().to_string())
         }
         "sign_out_account" => {
-            cancel_sign_in();
-            sh::sign_out_account();
-            Ok(state_json().to_string())
-        }
-        "cancel_sign_in" => {
-            cancel_sign_in();
+            sh::sign_out_account().map_err(|e| format!("{e:#}"))?;
             Ok(state_json().to_string())
         }
         "forget_replay_key" => {
@@ -498,70 +497,10 @@ pub fn run_async(op: &str, args_str: &str) -> Result<String, String> {
                 None => Ok(json!({ "up_to_date": true }).to_string()),
             }
         }
-        "link_launcher_account" => {
-            let acc = sh::link_from_launcher_account().map_err(|e| format!("{e:#}"))?;
-            Ok(serde_json::to_string(&acc).unwrap_or_else(|_| "{}".into()))
-        }
-        "start_discord_sign_in" => {
-            cancel_sign_in();
-            let cancel = Arc::new(AtomicBool::new(false));
-            if let Ok(mut f) = flows().lock() {
-                f.sign_in_cancel = Some(cancel.clone());
-                f.sign_in_state = json!({ "kind": "requesting" });
-            }
-            let dc = match vrce::request_code() {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if let Ok(mut f) = flows().lock() {
-                        f.sign_in_state = json!({ "kind": "failed", "error": msg });
-                    }
-                    return Err(msg);
-                }
-            };
-            let url = vrce::approve_url(&dc.code);
-            let _ = open::that(&url);
-            if let Ok(mut f) = flows().lock() {
-                f.sign_in_state = json!({
-                    "kind": "waiting",
-                    "code": dc.code,
-                    "url": url,
-                });
-            }
-            let until = Instant::now() + dc.expires_in;
-            let result = loop {
-                if cancel.load(Ordering::Relaxed) {
-                    break Err("Sign-in cancelled.".to_string());
-                }
-                if Instant::now() >= until {
-                    break Err("The sign-in code ran out. Try again.".to_string());
-                }
-                std::thread::sleep(Duration::from_secs(2));
-                if cancel.load(Ordering::Relaxed) {
-                    break Err("Sign-in cancelled.".to_string());
-                }
-                match vrce::poll(&dc.code) {
-                    Ok(Poll::Approved(tokens)) => {
-                        break sh::save_account_from_tokens(&tokens).map_err(|e| format!("{e:#}"));
-                    }
-                    Ok(Poll::Pending) => {}
-                    Err(e) => break Err(format!("{e:#}")),
-                }
-            };
-            if let Ok(mut f) = flows().lock() {
-                f.sign_in_cancel = None;
-                f.sign_in_state = match &result {
-                    Ok(_) => json!({ "kind": "idle" }),
-                    Err(e) => json!({ "kind": "failed", "error": e }),
-                };
-            }
-            let acc = result?;
-            Ok(serde_json::to_string(&acc).unwrap_or_else(|_| "{}".into()))
-        }
-        "refresh_guilds" => {
-            let guilds = sh::refresh_guilds().map_err(|e| format!("{e:#}"))?;
-            Ok(serde_json::to_string(&guilds).unwrap_or_else(|_| "[]".into()))
-        }
+        // Rust Server Host 0.1.1's buttons, for calls EchoVRCE no longer has.
+        "link_launcher_account" | "start_discord_sign_in" | "refresh_guilds" => Err(
+            "EchoVRCE's new servers don't take this any more. Update Rust Server Host on the Plugins page, then enter your Discord ID and EchoVRCE password.".into(),
+        ),
         "doctor" => {
             let cfg = Config::load();
             let running = supervisor::is_server_running();

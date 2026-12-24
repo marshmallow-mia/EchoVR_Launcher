@@ -5,8 +5,8 @@
 //! isn't shown or a dialog is open (a native view always covers what egui draws).
 //!
 //! The site never signs in with Discord itself: its login asks the launcher instead
-//! ([`Event::SignIn`]), which hands it a session. Only a view opened to approve a sign-in
-//! code ([`WebPane::open_sign_in`]) lets Discord's login in.
+//! ([`Event::SignIn`]), which hands it a session. Only a view opened to sign the launcher in
+//! ([`WebPane::open_sign_in`]) lets Discord's login in, and hands the launcher the session.
 
 /// Whether this build can show websites inside the window.
 pub fn supported() -> bool {
@@ -26,7 +26,7 @@ pub struct WebPane {
     placed: Option<[f32; 4]>,
     /// What to open with the next view.
     pending: Option<Pending>,
-    /// The open view approves a sign-in code (Discord's login may load in it).
+    /// The open view signs the launcher in (Discord's login may load in it).
     sign_in: bool,
     /// The web view couldn't be made: why.
     pub error: Option<String>,
@@ -35,10 +35,16 @@ pub struct WebPane {
     zoom: f64,
     /// What the page asked of the launcher, not yet taken.
     events: std::sync::Arc<std::sync::Mutex<Vec<Event>>>,
+    /// The session a sign-in view handed over, not yet taken (it holds tokens: never logged).
+    session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
+/// What the sign-in view's script puts before the session it hands over.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+const SESSION: &str = "session:";
+
 /// A view to make: the URL, a script that runs before each page, and whether it
-/// approves a sign-in code.
+/// signs the launcher in.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 struct Pending {
     url: String,
@@ -103,6 +109,7 @@ impl Default for WebPane {
             error: None,
             zoom: 1.0,
             events: Default::default(),
+            session: Default::default(),
         }
     }
 }
@@ -122,7 +129,7 @@ impl WebPane {
         self.pending.is_some()
     }
 
-    /// Whether the open view approves a sign-in code ([`WebPane::open_sign_in`]).
+    /// Whether the open view signs the launcher in ([`WebPane::open_sign_in`]).
     pub fn is_sign_in(&self) -> bool {
         self.is_open() && self.sign_in
     }
@@ -132,10 +139,18 @@ impl WebPane {
         self.open_view(url, init, false);
     }
 
-    /// Opens `url`, the page approving a sign-in code, in a new view where signing in
-    /// to echovrce.com with Discord works.
-    pub fn open_sign_in(&mut self, url: &str) {
-        self.open_view(url, "", true);
+    /// Opens `url`, the site's login, in a new view where signing in with Discord works.
+    /// `init` hands the session over by posting [`SESSION`] and the tokens.
+    pub fn open_sign_in(&mut self, url: &str, init: &str) {
+        if let Ok(mut s) = self.session.lock() {
+            *s = None;
+        }
+        self.open_view(url, init, true);
+    }
+
+    /// The session the sign-in view handed over (JSON), once.
+    pub fn take_session(&self) -> Option<String> {
+        self.session.lock().ok()?.take()
     }
 
     fn open_view(&mut self, url: &str, init: &str, sign_in: bool) {
@@ -271,6 +286,7 @@ impl WebPane {
         let home = url::Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string));
+        let ctx_ipc = ctx.clone();
         let (events, ctx) = (self.events.clone(), ctx.clone());
         let send = move |e: Event| {
             if let Ok(mut q) = events.lock() {
@@ -279,14 +295,15 @@ impl WebPane {
             ctx.request_repaint();
         };
         let (send_nav, send_window) = (send.clone(), send.clone());
-        let home_nav = home.clone();
+        let (session, wake) = (self.session.clone(), ctx_ipc);
+        let (home_nav, home_ipc) = (home.clone(), home.clone());
         wry::WebViewBuilder::new_with_web_context(context)
             .with_url(url)
             .with_initialization_script(init)
             .with_bounds(bounds)
             // The site's own pages stay inside; links elsewhere open in the browser.
-            // Discord's login stays inside only while approving a code; the site's own
-            // asks the launcher for a session instead.
+            // Discord's login stays inside only while signing the launcher in; the site's
+            // own asks the launcher for a session instead.
             .with_navigation_handler(move |to| match place(&to, home_nav.as_deref(), sign_in) {
                 Goes::Inside => true,
                 Goes::SignIn => {
@@ -309,6 +326,16 @@ impl WebPane {
                 );
             })
             .with_ipc_handler(move |req| {
+                if let Some(tokens) = req.body().strip_prefix(SESSION) {
+                    // Only from the site itself, in a view opened to sign in.
+                    if sign_in && from_site(&req.uri().to_string(), home_ipc.as_deref()) {
+                        if let Ok(mut s) = session.lock() {
+                            *s = Some(tokens.to_string());
+                        }
+                        wake.request_repaint();
+                    }
+                    return;
+                }
                 let z = match req.body().as_str() {
                     "zoom:in" => Zoom::In,
                     "zoom:out" => Zoom::Out,
@@ -320,7 +347,7 @@ impl WebPane {
             // Right-click → Inspect Element in debug builds.
             .with_devtools(cfg!(debug_assertions))
             // No windows of its own: the site then opens Discord's login in the view
-            // itself (approving a code), and other links go to the browser.
+            // itself (signing in), and other links go to the browser.
             .with_new_window_req_handler(move |to, _| {
                 match place(&to, home.as_deref(), sign_in) {
                     Goes::Inside if sign_in => {}
@@ -344,7 +371,7 @@ enum Goes {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-/// Where `to` goes from a view showing `home`'s site (`sign_in`: approving a code).
+/// Where `to` goes from a view showing `home`'s site (`sign_in`: signing the launcher in).
 fn place(to: &str, home: Option<&str>, sign_in: bool) -> Goes {
     let Ok(u) = url::Url::parse(to) else {
         return Goes::Inside;
@@ -362,6 +389,13 @@ fn place(to: &str, home: Option<&str>, sign_in: bool) -> Goes {
         (_, true) if discord => Goes::Inside,
         _ => Goes::Browser,
     }
+}
+
+/// Whether a message from the page at `from` comes from `home`'s site, over HTTPS.
+#[cfg(any(windows, target_os = "macos", test))]
+fn from_site(from: &str, home: Option<&str>) -> bool {
+    url::Url::parse(from)
+        .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some() && u.host_str() == home)
 }
 
 /// `r` (egui points) in the window's logical pixels.
@@ -398,7 +432,20 @@ mod tests {
     }
 
     #[test]
-    fn approving_a_code_keeps_discord_inside() {
+    fn a_session_comes_from_the_site_only() {
+        assert!(from_site("https://echovrce.com/device", HOME));
+        for other in [
+            "http://echovrce.com/device",
+            "https://discord.com/login",
+            "https://echovrce.com.example.org/",
+            "about:blank",
+        ] {
+            assert!(!from_site(other, HOME), "{other}");
+        }
+    }
+
+    #[test]
+    fn signing_in_keeps_discord_inside() {
         assert_eq!(place(LOGIN, HOME, true), Goes::Inside);
         assert_eq!(place("https://discord.com/login", HOME, true), Goes::Inside);
     }

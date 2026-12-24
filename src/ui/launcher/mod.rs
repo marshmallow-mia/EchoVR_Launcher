@@ -694,9 +694,9 @@ pub enum SnapVariant {
     SettingsLinks,
     /// EchoVRCE: signed in.
     VrceSignedIn,
-    /// EchoVRCE: waiting for the sign-in code to be approved.
-    VrceSigning,
-    /// EchoVRCE: the code being approved in the window.
+    /// EchoVRCE: the card for a Discord ID and password.
+    VrcePassword,
+    /// EchoVRCE: the site's login in the window.
     VrceSigningHere,
     /// Mods: the version has no mod loader yet.
     ModsNoLoader,
@@ -2233,7 +2233,7 @@ impl Dashboard {
             Some(SnapVariant::SettingsLinks) => {
                 self.link_handler = Some(links::Handler::Other("Spark".into()))
             }
-            Some(SnapVariant::VrceSignedIn) => self.vrce.demo(true),
+            Some(SnapVariant::VrceSignedIn) => self.vrce.demo(),
             Some(SnapVariant::VrceDown) => self.vrce.demo_down(true),
             Some(SnapVariant::VrceSignInFailed) => self.vrce.demo_down(false),
             Some(SnapVariant::LoginCode) => {
@@ -2261,7 +2261,7 @@ impl Dashboard {
                 | SnapVariant::FriendsPage
                 | SnapVariant::ServersShare),
             ) => {
-                self.vrce.demo(true);
+                self.vrce.demo();
                 let tab = if v == SnapVariant::ServersHistory {
                     servers::Tab::History
                 } else {
@@ -2293,7 +2293,12 @@ impl Dashboard {
                     });
                 }
             }
-            Some(SnapVariant::VrceSigning) => self.vrce.demo(false),
+            Some(SnapVariant::VrcePassword) => {
+                self.overlay = Some(setup::Overlay::VrcePassword {
+                    id: "100000000000000001".into(),
+                    password: "made-up".into(),
+                })
+            }
             Some(SnapVariant::VrceSigningHere) => self.vrce.demo_here(),
             Some(SnapVariant::EventSelected) => {
                 self.state.versions.push(InstalledVersion {
@@ -3085,7 +3090,6 @@ impl Dashboard {
             self.notices.push(n);
         }
         self.after_sign_in();
-        echovrce::site_linked(self);
         let session = self.vrce.session();
         // Host-only mode: nothing here plays, so no game's sign-in is kept, no version
         // kept ready, and EchoVRCE isn't asked for lobbies, friends and invites.

@@ -1,23 +1,22 @@
-//! EchoVRCE (echovrce.com), the community's game service: signing the launcher in as a
-//! device of your account, keeping that session renewed, and reading the account. The
-//! calls are the feed bot's, for a person at the launcher.
+//! EchoVRCE (echovrce.com), the community's game service: signing the launcher in to your
+//! account, keeping that session renewed, and reading the account.
 //!
-//! * Sign in: the launcher asks for a device code, you approve it on
-//!   `echovrce.com/login/device` (opened with the code filled in), and the launcher picks
-//!   up the session: a short-lived token and a refresh token. Tokens can also be pasted.
-//! * The token is renewed before it runs out; the refresh token rotates every time.
-//! * The keys the calls need are the ones echovrce.com's own web app publishes in its
-//!   `config.json`; they are read from there, never stored.
+//! * Sign in: with Discord on echovrce.com's own login page, in the launcher's web view
+//!   (Windows, macOS), which hands the session over; or with your Discord ID and EchoVRCE
+//!   password ([`password_sign_in`]). Tokens can also be pasted.
+//! * The token is renewed before it runs out; the refresh token rotates every time. Only
+//!   the launcher renews it: the site inside the window gets the token alone.
+//! * The calls go through echovrce.com's own API address, as the site's do, and need no key
+//!   (since EchoVRCE's new servers of December 2026, which dropped the sign-in with a code).
 //! * The session is kept in the Windows Credential Manager (on macOS and Linux in a file
 //!   only the user can read) and never logged.
 //! * Sessions run out by EchoVRCE's clock, not the computer's ([`now`]): a computer clock
 //!   that is hours off would make every session look ended.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,8 +27,10 @@ pub mod game;
 
 /// The website.
 pub const WEB: &str = "https://echovrce.com";
-const CONFIG_URL: &str = "https://echovrce.com/config.json";
-const DEFAULT_API: &str = "https://g.echovrce.com/v2";
+/// The API the website itself uses.
+const API: &str = "https://echovrce.com/nk/v2";
+/// Signs in with a Discord ID and password, or renews a session with its refresh token.
+const PASSWORD_URL: &str = "https://g.echovrce.com/v2/rpc/account/authenticate/password?unwrap";
 /// Renew the session when it has less than this left.
 pub const MARGIN: Duration = Duration::from_secs(300);
 /// How long one call may take.
@@ -267,56 +268,6 @@ pub fn parse_pasted(text: &str) -> Option<(Option<String>, Option<String>)> {
 
 // ---- the API ----
 
-/// Where the API is and the keys its calls need, from the web app's config.
-#[derive(Clone)]
-struct Api {
-    base: String,
-    http_key: String,
-    server_key: String,
-}
-
-fn api() -> Result<Api> {
-    static API: Mutex<Option<Api>> = Mutex::new(None);
-    if let Some(a) = API.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        return Ok(a);
-    }
-    let cfg: Value = serde_json::from_str(&http::get_text(CONFIG_URL)?)
-        .context("echovrce.com's configuration couldn't be read")?;
-    let get = |k: &str| cfg.get(k).and_then(Value::as_str).unwrap_or_default();
-    let base = match get("VITE_NAKAMA_API_BASE") {
-        b if b.starts_with("https://") => b.trim_end_matches('/').to_string(),
-        _ => DEFAULT_API.to_string(),
-    };
-    let a = Api {
-        base,
-        http_key: get("VITE_NAKAMA_HTTP_KEY").to_string(),
-        server_key: get("VITE_NAKAMA_SERVER_KEY").to_string(),
-    };
-    if a.http_key.is_empty() {
-        bail!("echovrce.com's configuration has no API key");
-    }
-    *API.lock().unwrap_or_else(|p| p.into_inner()) = Some(a.clone());
-    Ok(a)
-}
-
-impl Api {
-    fn rpc_url(&self, name: &str) -> String {
-        format!(
-            "{}/rpc/{name}?unwrap&http_key={}",
-            self.base,
-            url::form_urlencoded::byte_serialize(self.http_key.as_bytes()).collect::<String>()
-        )
-    }
-
-    fn basic_server(&self) -> String {
-        let raw = format!("{}:", self.server_key);
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(raw)
-        )
-    }
-}
-
 /// One call: (status, JSON body or `null`). `auth` is an `Authorization` header value.
 fn call(
     method: reqwest::Method,
@@ -363,148 +314,37 @@ fn tokens_in(body: &Value) -> Option<Tokens> {
     })
 }
 
-// ---- signing in with a device code ----
+// ---- signing in with a password ----
 
-/// A code to approve on echovrce.com.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceCode {
-    pub code: String,
-    /// How long it can be approved for.
-    pub expires_in: Duration,
+/// Pure: a Discord user ID as it is typed or pasted, or `None` when it can't be one.
+pub fn discord_id(text: &str) -> Option<String> {
+    let id = text.trim();
+    let digits = (17..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| id.to_string())
 }
 
-/// Asks for a device code.
-pub fn request_code() -> Result<DeviceCode> {
-    let a = api()?;
+/// Signs in with a Discord ID and the account's EchoVRCE password. The password is sent
+/// this once and kept nowhere.
+pub fn password_sign_in(discord_id: &str, password: &str) -> Result<Tokens> {
     let (status, body) = call(
         reqwest::Method::POST,
-        &a.rpc_url("device/auth/request"),
-        Some(&json!({})),
+        PASSWORD_URL,
+        Some(&json!({ "discord_id": discord_id, "password": password })),
         None,
     )?;
-    if unavailable_status(status) {
-        return Err(unavailable(status, &body));
-    }
-    let code = body
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|_| status == 200);
-    let Some(code) = code else {
-        bail!(
-            "EchoVRCE didn't give a sign-in code ({status}: {}).",
-            message(&body)
-        );
-    };
-    Ok(DeviceCode {
-        code: code.to_string(),
-        expires_in: Duration::from_secs(
-            body.get("expires_in")
-                .and_then(Value::as_u64)
-                .unwrap_or(300),
-        ),
-    })
+    password_answer(status, &body)
 }
 
-/// The page that approves `code`, with it filled in.
-pub fn approve_url(code: &str) -> String {
-    let plain: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
-    format!("{WEB}/login/device?code={plain}")
-}
-
-/// What polling a device code found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Poll {
-    /// Not approved yet.
-    Pending,
-    Approved(Tokens),
-}
-
-/// Asks whether `code` was approved yet.
-pub fn poll(code: &str) -> Result<Poll> {
-    let a = api()?;
-    let (status, body) = call(
-        reqwest::Method::POST,
-        &a.rpc_url("device/auth/poll"),
-        Some(&json!({ "code": code })),
-        None,
-    )?;
-    poll_answer(status, &body)
-}
-
-/// Pure: what an answer to a poll means. EchoVRCE not answering ([`Unavailable`]) isn't
-/// the code's fault: the caller asks again.
-fn poll_answer(status: u16, body: &Value) -> Result<Poll> {
+/// Pure: what the answer to a password sign-in means.
+fn password_answer(status: u16, body: &Value) -> Result<Tokens> {
     match (status, tokens_in(body)) {
-        (200, Some(t)) => Ok(Poll::Approved(t)),
-        (200, None) if body.get("status").and_then(Value::as_str) == Some("pending") => {
-            Ok(Poll::Pending)
-        }
-        (s, _) if unavailable_status(s) => Err(unavailable(s, body)),
-        (200, None) if body.get("status").and_then(Value::as_str) == Some("expired") => {
-            bail!("The sign-in code ran out. Try again.")
-        }
-        _ => bail!(
-            "The sign-in code didn't work ({status}: {}). Try again.",
-            message(body)
+        (200, Some(t)) => Ok(t),
+        (400 | 401 | 403, _) => bail!(
+            "EchoVRCE didn't accept that Discord ID and password. The password is the one of your EchoVRCE account, not Discord's."
         ),
+        (s, _) if unavailable_status(s) => Err(unavailable(s, body)),
+        _ => bail!("EchoVRCE didn't sign you in ({status}: {}).", message(body)),
     }
-}
-
-/// A second session for the same account, as another device of it -- for echovrce.com
-/// inside the window, and for the Echo-RS server host, which renew (and so rotate) their own
-/// refresh tokens: sharing the launcher's would sign one of them out. `token` is the
-/// launcher's session.
-pub fn link_device(token: &str) -> Result<Tokens> {
-    let a = api()?;
-    let auth = format!("Bearer {token}");
-    let rpc = |name: &str| format!("{}/rpc/{name}?unwrap", a.base);
-    let (status, body) = call(
-        reqwest::Method::POST,
-        &rpc("device/auth/request"),
-        Some(&json!({})),
-        Some(&auth),
-    )?;
-    let code = body
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|_| status == 200)
-        .map(str::to_string);
-    let Some(code) = code else {
-        if status == 401 {
-            return Err(SignedOut.into());
-        }
-        bail!(
-            "EchoVRCE didn't link a session ({status}: {}).",
-            message(&body)
-        );
-    };
-    let (status, body) = call(
-        reqwest::Method::POST,
-        &rpc("device/auth/verify"),
-        Some(&json!({ "code": code })),
-        Some(&auth),
-    )?;
-    if status != 200 {
-        bail!(
-            "EchoVRCE didn't approve the linked session ({status}: {}).",
-            message(&body)
-        );
-    }
-    for _ in 0..10 {
-        let (status, body) = call(
-            reqwest::Method::POST,
-            &rpc("device/auth/poll"),
-            Some(&json!({ "code": code })),
-            Some(&auth),
-        )?;
-        if status == 200 {
-            if let Some(t) = tokens_in(&body) {
-                return Ok(t);
-            }
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    bail!("EchoVRCE didn't hand over the linked session. Try again.")
 }
 
 /// A JWT's claims (its payload), `Null` when it isn't one.
@@ -519,80 +359,99 @@ pub fn jwt_claims(token: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The script that signs echovrce.com in with `tokens` (a session linked for it) before
-/// its own scripts run, once per linked session: later the site renews that session
-/// itself. A newly linked session always replaces what the site had (on macOS its storage
-/// outlives the launcher's data, so it may still hold an ended session of the same
-/// account). With no tokens it only signs out a session left from another account.
-pub fn site_sign_in_script(account: &str, tokens: Option<&Tokens>) -> String {
+/// The script that signs echovrce.com in with `token` before its own scripts run. It gets
+/// no refresh token: the launcher alone renews the session, since a renewal by the site
+/// would end the launcher's. Each `turn` signs the site in once, so a page that dropped
+/// its session can be given the same one again. With no token it only signs the site out.
+pub fn site_sign_in_script(token: Option<&str>, turn: u64) -> String {
     use sha2::{Digest, Sha256};
     let js = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-    let (session, set) = match tokens {
+    let (session, set) = match token {
         Some(t) => (
-            hex::encode(&Sha256::digest(t.token.as_bytes())[..8]),
-            format!(
-                "localStorage.setItem('jwt',{});{}",
-                js(&t.token),
-                t.refresh_token
-                    .as_deref()
-                    .map(|r| format!("localStorage.setItem('refreshToken',{});", js(r)))
-                    .unwrap_or_default()
-            ),
+            format!("{}-{turn}", hex::encode(&Sha256::digest(t.as_bytes())[..8])),
+            format!("localStorage.setItem('jwt',{});", js(t)),
         ),
         None => (String::new(), String::new()),
     };
     format!(
-        "(function(){{try{{var want={account},have=localStorage.getItem('echovrLauncherAccount')||'',\
-         session={session},had=localStorage.getItem('echovrLauncherSession')||'';\
-         if(have!==want||(session&&had!==session)){{localStorage.removeItem('jwt');\
-         localStorage.removeItem('refreshToken');localStorage.removeItem('authTokenExpiry');{set}\
-         localStorage.setItem('echovrLauncherAccount',want);\
-         localStorage.setItem('echovrLauncherSession',session||had);}}}}catch(e){{}}}})();",
-        account = js(account),
+        "(function(){{try{{if(location.origin!=={WEB:?})return;var session={session};\
+         if(!session||localStorage.getItem('echovrLauncherSession')!==session){{\
+         localStorage.removeItem('jwt');localStorage.removeItem('refreshToken');\
+         localStorage.removeItem('authTokenExpiry');{set}\
+         localStorage.setItem('echovrLauncherSession',session);}}}}catch(e){{}}}})();",
         session = js(&session),
+    )
+}
+
+/// The script for the site's login page when it signs the launcher in: it starts signed
+/// out (once per `turn`), and hands over the session as soon as there is one. The refresh
+/// token leaves the page with it.
+pub fn take_session_script(turn: u64) -> String {
+    format!(
+        "(function(){{if(location.origin!=={WEB:?}||window.top!==window)return;\
+         var all=['jwt','refreshToken','authTokenExpiry','echovrLauncherSession'],turn='{turn}';\
+         if(sessionStorage.getItem('echovrLauncherSignIn')!==turn){{\
+         all.forEach(function(k){{localStorage.removeItem(k)}});\
+         sessionStorage.setItem('echovrLauncherSignIn',turn);}}\
+         var t=setInterval(function(){{var j=localStorage.getItem('jwt'),\
+         r=localStorage.getItem('refreshToken');if(!j||!r)return;clearInterval(t);\
+         localStorage.removeItem('refreshToken');\
+         window.ipc.postMessage('session:'+JSON.stringify({{token:j,refresh_token:r}}));\
+         }},250);}})();"
+    )
+}
+
+/// The script that gives an open page of the site the renewed `token`.
+pub fn site_renew_script(token: &str) -> String {
+    let token = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{try{{if(location.origin==={WEB:?}&&localStorage.getItem('jwt'))\
+         localStorage.setItem('jwt',{token});}}catch(e){{}}}})();"
     )
 }
 
 // ---- keeping the session ----
 
-/// Renews the session with `refresh_token`: as a device, then as a plain session. A
-/// refused refresh token means signing in again (`SignedOut`).
+/// Renews the session with `refresh_token`: where the site renews its own, else (when that
+/// isn't answering, or isn't there) at the game service. Only a refused refresh token means
+/// signing in again (`SignedOut`): a server that is down or moved doesn't end the session.
 pub fn refresh(refresh_token: &str) -> Result<Tokens> {
-    let a = api()?;
     let attempts = [
         (
-            a.rpc_url("device/auth/refresh"),
-            json!({ "refresh_token": refresh_token, "token": refresh_token }),
-            None,
+            format!("{API}/account/session/refresh"),
+            json!({ "token": refresh_token }),
         ),
         (
-            format!("{}/account/session/refresh", a.base),
-            json!({ "token": refresh_token }),
-            Some(a.basic_server()),
+            PASSWORD_URL.to_string(),
+            json!({ "refresh_token": refresh_token }),
         ),
     ];
-    let mut refused = true;
-    let mut down = None;
-    for (url, body, auth) in attempts {
-        let (status, answer) = call(reqwest::Method::POST, &url, Some(&body), auth.as_deref())?;
-        if status == 200 {
-            if let Some(mut t) = tokens_in(&answer) {
-                // A refresh that doesn't rotate keeps the old refresh token.
-                t.refresh_token
-                    .get_or_insert_with(|| refresh_token.to_string());
-                return Ok(t);
+    let mut last = None;
+    for (url, body) in attempts {
+        let answer = call(reqwest::Method::POST, &url, Some(&body), None)
+            .and_then(|(status, answer)| renewal_answer(status, &answer, refresh_token));
+        match answer {
+            Err(e) if !is_signed_out(&e) => {
+                tracing::info!("echovrce: renewing the session: {e:#}");
+                last.get_or_insert(e);
             }
-        }
-        tracing::info!("echovrce: refresh attempt answered {status}");
-        refused &= matches!(status, 400 | 401 | 403 | 404);
-        if unavailable_status(status) {
-            down = Some(unavailable(status, &answer));
+            done => return done,
         }
     }
-    match down {
-        _ if refused => Err(SignedOut.into()),
-        Some(e) => Err(e),
-        None => bail!("EchoVRCE didn't renew the session right now. It tries again later."),
+    Err(last.unwrap_or_else(|| anyhow!(Unavailable("EchoVRCE didn't renew the session".into()))))
+}
+
+/// Pure: what the answer to a renewal with `refresh_token` means.
+fn renewal_answer(status: u16, body: &Value, refresh_token: &str) -> Result<Tokens> {
+    match (status, tokens_in(body)) {
+        (200, Some(mut t)) => {
+            // A renewal that doesn't rotate keeps the old refresh token.
+            t.refresh_token
+                .get_or_insert_with(|| refresh_token.to_string());
+            Ok(t)
+        }
+        (400 | 401 | 403, _) => Err(SignedOut.into()),
+        _ => Err(unavailable(status, body)),
     }
 }
 
@@ -633,10 +492,9 @@ impl Account {
 
 /// Reads the account `token` belongs to; `SignedOut` when the token is refused.
 pub fn account(token: &str) -> Result<Account> {
-    let a = api()?;
     let (status, body) = call(
         reqwest::Method::GET,
-        &format!("{}/account", a.base),
+        &format!("{API}/account"),
         None,
         Some(&format!("Bearer {token}")),
     )?;
@@ -684,47 +542,6 @@ pub fn check(tokens: &Tokens) -> Result<(Option<Tokens>, Account)> {
         }
         r => r.map(|acc| (renewed, acc)),
     }
-}
-
-/// Ends the session on the server (the local copy is forgotten anyway). A token that ran
-/// out is renewed first. EchoVRCE refuses its own refresh tokens there (400): then the
-/// session token alone is ended, and the refresh token runs out by itself.
-pub fn logout(tokens: &Tokens) -> Result<()> {
-    let (mut status, mut body) = logout_with(tokens, true)?;
-    if status == 401 {
-        match tokens.refresh_token.as_deref().map(refresh) {
-            Some(Ok(renewed)) => (status, body) = logout_with(&renewed, true)?,
-            // Nothing left to end.
-            Some(Err(e)) if is_signed_out(&e) => return Ok(()),
-            Some(Err(e)) => return Err(e),
-            None => return Ok(()),
-        }
-    }
-    if status == 400 && tokens.refresh_token.is_some() {
-        (status, body) = logout_with(tokens, false)?;
-    }
-    if !(200..300).contains(&status) {
-        bail!(
-            "EchoVRCE didn't end the session ({status}: {})",
-            message(&body)
-        );
-    }
-    Ok(())
-}
-
-/// `/session/logout` for `tokens` (`with_refresh`: its refresh token too).
-fn logout_with(tokens: &Tokens, with_refresh: bool) -> Result<(u16, Value)> {
-    let a = api()?;
-    let mut body = json!({ "token": tokens.token });
-    if with_refresh {
-        body["refresh_token"] = json!(tokens.refresh_token);
-    }
-    call(
-        reqwest::Method::POST,
-        &format!("{}/session/logout", a.base),
-        Some(&body),
-        Some(&format!("Bearer {}", tokens.token)),
-    )
 }
 
 // ---- where the session is kept ----
@@ -859,37 +676,51 @@ pub mod store {
 mod tests {
     use super::*;
 
-    /// A poll that EchoVRCE doesn't answer is asked again; a refused code isn't.
+    /// Only a refused refresh token ends the session: a server that is down, or a route
+    /// that isn't there (EchoVRCE's move of December 2026), keeps it.
     #[test]
-    fn poll_answers() {
-        let pending = json!({ "status": "pending" });
-        assert_eq!(poll_answer(200, &pending).unwrap(), Poll::Pending);
-        let expired = json!({ "status": "expired" });
-        assert!(poll_answer(200, &expired)
-            .unwrap_err()
-            .to_string()
-            .contains("ran out"));
-        let approved = json!({ "token": "t", "refresh_token": "r" });
-        assert!(matches!(
-            poll_answer(200, &approved).unwrap(),
-            Poll::Approved(_)
-        ));
-        for status in [502, 503, 500, 429] {
-            let e = poll_answer(status, &Value::Null).unwrap_err();
-            assert!(is_unavailable(&e), "{status}");
-            assert_eq!(
-                e.to_string(),
-                format!("EchoVRCE isn't answering right now ({status})")
-            );
+    fn renewal_answers() {
+        let new = json!({ "token": "t", "refresh_token": "r2" });
+        let t = renewal_answer(200, &new, "r1").unwrap();
+        assert_eq!(t.refresh_token.as_deref(), Some("r2"));
+        let kept = renewal_answer(200, &json!({ "token": "t" }), "r1").unwrap();
+        assert_eq!(kept.refresh_token.as_deref(), Some("r1"));
+        for status in [401, 403] {
+            let e = renewal_answer(status, &Value::Null, "r1").unwrap_err();
+            assert!(is_signed_out(&e), "{status}");
         }
-        let e = poll_answer(503, &json!({ "message": "maintenance" })).unwrap_err();
+        for status in [404, 429, 500, 502, 503] {
+            let e = renewal_answer(status, &Value::Null, "r1").unwrap_err();
+            assert!(!is_signed_out(&e) && is_unavailable(&e), "{status}");
+        }
         assert_eq!(
-            e.to_string(),
+            renewal_answer(503, &json!({ "message": "maintenance" }), "r1")
+                .unwrap_err()
+                .to_string(),
             "EchoVRCE isn't answering right now (503: maintenance)"
         );
-        for status in [400, 404, 410] {
-            let e = poll_answer(status, &json!({ "message": "expired" })).unwrap_err();
-            assert!(!is_unavailable(&e), "{status}");
+    }
+
+    #[test]
+    fn password_answers() {
+        let ok = json!({ "token": "t", "refresh_token": "r" });
+        assert_eq!(password_answer(200, &ok).unwrap().token, "t");
+        let refused = password_answer(401, &Value::Null).unwrap_err();
+        assert!(!is_unavailable(&refused));
+        assert!(refused.to_string().contains("didn't accept"));
+        assert!(is_unavailable(
+            &password_answer(502, &Value::Null).unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn reads_discord_ids() {
+        assert_eq!(
+            discord_id(" 100000000000000001\n").as_deref(),
+            Some("100000000000000001")
+        );
+        for wrong in ["", "marshmallow", "12345", "<@100000000000000001>"] {
+            assert_eq!(discord_id(wrong), None, "{wrong}");
         }
     }
 
@@ -966,28 +797,18 @@ mod tests {
         assert_eq!(parse_pasted("hello there friend"), None);
     }
 
+    /// The site gets the token only, on echovrce.com only, and once per turn.
     #[test]
-    fn site_script_signs_in_once_per_account() {
-        let t = Tokens {
-            token: "a.b'c".into(),
-            refresh_token: Some("r\"1".into()),
-        };
-        let s = site_sign_in_script("acc-1", Some(&t));
-        assert!(s.contains(r#"var want="acc-1""#));
+    fn site_script_gives_the_token_alone() {
+        let s = site_sign_in_script(Some("a.b'c"), 1);
         // Values are JSON strings: quotes in them can't break out.
         assert!(s.contains(r#"localStorage.setItem('jwt',"a.b'c")"#));
-        assert!(s.contains(r#"localStorage.setItem('refreshToken',"r\"1")"#));
-        let none = site_sign_in_script("", None);
-        assert!(!none.contains("setItem('jwt'"));
-        assert!(none.contains("removeItem('jwt')"));
-    }
-
-    #[test]
-    fn approval_link_has_the_code() {
-        assert_eq!(
-            approve_url("C6N4-QX7Z"),
-            "https://echovrce.com/login/device?code=C6N4QX7Z"
-        );
+        assert!(s.contains("removeItem('refreshToken')") && !s.contains("setItem('refreshToken'"));
+        assert!(s.contains(r#"location.origin!=="https://echovrce.com""#));
+        assert_ne!(s, site_sign_in_script(Some("a.b'c"), 2));
+        let none = site_sign_in_script(None, 0);
+        assert!(!none.contains("setItem('jwt'") && none.contains("removeItem('jwt')"));
+        assert!(site_renew_script("x\"y").contains(r#"setItem('jwt',"x\"y")"#));
     }
 
     #[test]
@@ -1002,13 +823,13 @@ mod tests {
         assert_eq!(tokens_in(&json!({"status": "pending"})), None);
     }
 
-    /// The real sign-in: a code comes back and is pending (needs network).
+    /// The real routes are there and refuse made-up values (needs network).
     #[test]
-    #[ignore]
-    fn live_device_code_is_pending() {
-        let c = request_code().unwrap();
-        // Its length is EchoVRCE's choice (9 characters once, 4 since October 2026).
-        assert!(!c.code.is_empty());
-        assert_eq!(poll(&c.code).unwrap(), Poll::Pending);
+    #[ignore = "network: asks EchoVRCE with made-up values"]
+    fn live_routes_refuse_made_up_values() {
+        assert!(is_signed_out(&refresh("not-a-token").unwrap_err()));
+        let e = password_sign_in("100000000000000001", "not-a-password").unwrap_err();
+        assert!(e.to_string().contains("didn't accept"), "{e:#}");
+        assert!(is_signed_out(&account("not-a-token").unwrap_err()));
     }
 }

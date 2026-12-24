@@ -47,6 +47,8 @@ pub(super) enum Overlay {
     },
     /// "Join a lobby": a lobby link or ID to start Echo VR into.
     JoinLobby { input: String },
+    /// EchoVRCE: sign in with a Discord ID and password, as typed.
+    VrcePassword { id: String, password: String },
     /// EchoVRCE: sign in with pasted tokens.
     VrceTokens { input: String },
     /// Servers: start a new match (mode, place, guild, Combat map).
@@ -756,6 +758,7 @@ pub(super) fn draw_overlay(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context
             Some(Overlay::PackServer { .. }) => pack_server_card(d, k),
             Some(Overlay::JoinLobby { .. }) => super::play::lobby_card(d, k, ctx),
             Some(Overlay::LoginNotice(_)) => super::play::login_card(d, k, ctx),
+            Some(Overlay::VrcePassword { .. }) => super::echovrce::password_card(d, k, ctx),
             Some(Overlay::VrceTokens { .. }) => super::echovrce::tokens_card(d, k, ctx),
             Some(Overlay::StartServer { .. }) => super::servers::start_card(d, k, ctx),
             Some(Overlay::ShareMatch { .. }) => super::servers::share_card(d, k, ctx),

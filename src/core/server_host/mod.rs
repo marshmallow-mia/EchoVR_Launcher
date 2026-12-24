@@ -20,15 +20,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::core::echovrce::{self, Tokens};
+use crate::core::echovrce;
 use crate::core::paths;
 
 /// Background supervisor flag.
 pub const FLAG: &str = "--server-host";
-/// Default EchoVRCE ServerDB upstream for Discord device-auth sign-in.
-pub const UPSTREAM_ECHOVRCE: &str = "ws://g.echovrce.com:80/nevr";
+/// Where EchoVRCE's game servers register, with their host's Discord ID and password. (Echo-RS
+/// can also renew a session from an account file, but EchoVRCE's new servers of December
+/// 2026 dropped the calls it does that with.)
+pub const UPSTREAM_ECHOVRCE: &str = "ws://g.echovrce.com:80/serverdb";
 /// Supported Echo-RS simulation frame rates (strictly 120 Hz or 180 Hz).
 #[allow(dead_code)]
 pub const FRAME_RATES: [u16; 2] = [120, 180];
@@ -66,6 +68,7 @@ pub fn config_path() -> PathBuf {
     dir().join("config.json")
 }
 
+/// The account file of launcher 0.14.0, no longer used.
 pub fn account_path() -> PathBuf {
     dir().join("echovrce-account.json")
 }
@@ -126,13 +129,15 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::rename(&part, path).with_context(|| format!("replace {}", path.display()))
 }
 
-// ---- Secrets (pasted config JSON & Discord webhook) ----
+// ---- Secrets (EchoVRCE password, pasted config JSON & Discord webhook) ----
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Secrets {
     pub config_json: String,
     pub webhook: String,
+    /// The EchoVRCE password of [`Config::discord_id`]'s account.
+    pub password: String,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -143,12 +148,13 @@ impl std::fmt::Debug for Secrets {
                 &(!self.config_json.is_empty()).then_some("…"),
             )
             .field("webhook", &(!self.webhook.is_empty()).then_some("…"))
+            .field("password", &(!self.password.is_empty()).then_some("…"))
             .finish()
     }
 }
 
 pub mod secrets {
-    //! Stores sensitive Server Host fields (pasted config JSON and Discord webhook URL) in
+    //! Stores sensitive Server Host fields (EchoVRCE password, pasted config JSON and Discord webhook URL) in
     //! Windows Credential Manager, or an owner-only file on Unix/fallback.
     use super::Secrets;
     use anyhow::Result;
@@ -199,7 +205,7 @@ pub mod secrets {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SignIn {
-    /// EchoVRCE Discord OAuth account file (`--account-file`).
+    /// EchoVRCE, with the host's Discord ID and password.
     #[default]
     Discord,
     /// Pasted Nakama or EchoRelay `config.json` (or bare `ws://` / `wss://` ServerDB URL).
@@ -258,6 +264,11 @@ impl Default for Alerts {
 #[serde(default)]
 pub struct Config {
     pub sign_in: SignIn,
+    /// The Discord ID of the EchoVRCE account the servers register as.
+    pub discord_id: String,
+    /// That account's EchoVRCE password (stored in [`secrets`]).
+    #[serde(skip)]
+    pub password: String,
     /// Pasted `config.json` or bare `ws://` URL (stored in [`secrets`]).
     #[serde(skip)]
     pub config_json: String,
@@ -308,6 +319,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             sign_in: SignIn::Discord,
+            discord_id: String::new(),
+            password: String::new(),
             config_json: String::new(),
             builtin_bind: "0.0.0.0:7777".into(),
             server_count: 4,
@@ -455,6 +468,7 @@ impl Config {
         let sec = secrets::load();
         cfg.config_json = sec.config_json;
         cfg.alerts.webhook = sec.webhook;
+        cfg.password = sec.password;
         cfg
     }
 
@@ -487,6 +501,7 @@ impl Config {
         secrets::save(&Secrets {
             config_json: clean.config_json,
             webhook: clean.alerts.webhook,
+            password: clean.password,
         })
     }
 
@@ -526,11 +541,39 @@ impl Config {
             .collect()
     }
 
+    /// The Discord ID the servers register with, once there is a password for it too.
+    pub fn account(&self) -> Option<String> {
+        echovrce::discord_id(&self.discord_id).filter(|_| !self.password.is_empty())
+    }
+
+    /// Where Echo-RS registers its servers. It can hold a password: it is handed over as
+    /// `ERS_UPSTREAM`, never as an argument (any program can read those).
+    pub fn upstream(&self) -> Result<Option<String>> {
+        match self.sign_in {
+            SignIn::Builtin => Ok(None),
+            SignIn::Discord => {
+                let id = self
+                    .account()
+                    .context("Enter your Discord ID and EchoVRCE password first.")?;
+                let password: String =
+                    url::form_urlencoded::byte_serialize(self.password.as_bytes()).collect();
+                Ok(Some(format!(
+                    "{UPSTREAM_ECHOVRCE}?discordid={id}&password={password}"
+                )))
+            }
+            SignIn::Config => match self.parse_backend() {
+                BackendState::Ok(u) => Ok(Some(u)),
+                BackendState::Empty => bail!("No backend config pasted."),
+                BackendState::Bad(e) => bail!("{e}"),
+            },
+        }
+    }
+
     /// Checks whether the selected connection mode is ready.
-    pub fn parse_backend(&self, has_account: bool) -> BackendState {
+    pub fn parse_backend(&self) -> BackendState {
         match self.sign_in {
             SignIn::Discord => {
-                if has_account {
+                if self.account().is_some() {
                     BackendState::Ok(UPSTREAM_ECHOVRCE.into())
                 } else {
                     BackendState::Empty
@@ -580,15 +623,16 @@ impl Config {
     }
 
     /// Blocking configuration issues shown before Start.
-    pub fn problems(&self, has_binary: bool, has_account: bool) -> Vec<String> {
+    pub fn problems(&self, has_binary: bool) -> Vec<String> {
         let mut out = Vec::new();
         if !has_binary {
             out.push("Echo-RS server binary isn't downloaded yet.".into());
         }
-        match self.parse_backend(has_account) {
+        match self.parse_backend() {
             BackendState::Empty if self.sign_in == SignIn::Discord => {
                 out.push(
-                    "Sign in to EchoVRCE with Discord, or choose another connection mode.".into(),
+                    "Enter your Discord ID and EchoVRCE password, or choose another connection mode."
+                        .into(),
                 );
             }
             BackendState::Empty => out.push("Paste your backend config.json.".into()),
@@ -613,7 +657,7 @@ impl Config {
         out
     }
 
-    /// Builds the CLI arguments for `echo-rust-server`.
+    /// Builds the CLI arguments for `echo-rust-server` ([`Config::upstream`] goes with them).
     /// Never passes `--balance` or `ERS_REPLAY_KEY`.
     pub fn args(
         &self,
@@ -629,25 +673,14 @@ impl Config {
                 a.extend([
                     "--backend".into(),
                     "echorelay".into(),
-                    "--upstream".into(),
-                    UPSTREAM_ECHOVRCE.into(),
-                    "--account-file".into(),
-                    account_path().display().to_string(),
                     "--bind".into(),
                     format!("127.0.0.1:{hub_port}"),
                 ]);
             }
             SignIn::Config => {
-                let upstream = match self.parse_backend(false) {
-                    BackendState::Ok(u) => u,
-                    BackendState::Empty => bail!("No backend config pasted."),
-                    BackendState::Bad(e) => bail!("{e}"),
-                };
                 a.extend([
                     "--backend".into(),
                     "echorelay".into(),
-                    "--upstream".into(),
-                    upstream,
                     "--bind".into(),
                     format!("127.0.0.1:{hub_port}"),
                 ]);
@@ -656,7 +689,7 @@ impl Config {
                 }
             }
             SignIn::Builtin => {
-                let bind = match self.parse_backend(false) {
+                let bind = match self.parse_backend() {
                     BackendState::Ok(b) => b,
                     BackendState::Bad(e) => bail!("{e}"),
                     BackendState::Empty => "0.0.0.0:7777".into(),
@@ -748,82 +781,22 @@ impl Config {
 
 // ---- Account & Guild helpers ----
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AccountOnFile {
-    pub username: String,
-    pub discord_id: String,
+/// The Discord ID of the launcher's own EchoVRCE sign-in, to suggest for the servers.
+pub fn launcher_discord_id() -> Option<String> {
+    let session = echovrce::store::load()?;
+    let claims = echovrce::jwt_claims(&session.token);
+    echovrce::discord_id(claims.pointer("/vrs/did")?.as_str()?)
 }
 
-/// Reads the EchoVRCE account file that `echo-rust-server --account-file` uses.
-pub fn account_on_file() -> Option<AccountOnFile> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(account_path()).ok()?).ok()?;
-    v.get("refresh_token")?.as_str().filter(|t| !t.is_empty())?;
-    let s = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    Some(AccountOnFile {
-        username: s("username"),
-        discord_id: s("discord_id"),
-    })
-}
-
-/// Writes an EchoVRCE device-auth token pair into `echovrce-account.json` in the exact
-/// format `echo-rust-server --account-file` expects (refresh token only, never session JWT).
-pub fn save_account_from_tokens(tokens: &Tokens) -> Result<AccountOnFile> {
-    let Some(refresh) = tokens.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
-        bail!("EchoVRCE's sign-in has no refresh token: the server couldn't keep it renewed.");
-    };
-    let claims = echovrce::jwt_claims(&tokens.token);
-    let mut username = claims
-        .get("usn")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let mut discord_id = claims
-        .pointer("/vrs/did")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if username.is_empty() || discord_id.is_empty() {
-        if let Ok(acc) = echovrce::account(&tokens.token) {
-            if username.is_empty() {
-                username = acc.username;
-            }
-            if discord_id.is_empty() {
-                discord_id = acc.discord_id;
-            }
-        }
-    }
-    let body = json!({
-        "refresh_token": refresh,
-        "discord_id": discord_id,
-        "username": username,
-    });
-    write_private(&account_path(), body.to_string().as_bytes())?;
-    Ok(AccountOnFile {
-        username,
-        discord_id,
-    })
-}
-
-/// Mints a dedicated device session from the launcher's own EchoVRCE sign-in and saves it
-/// for `echo-rust-server` (so rotating the server's refresh token never signs out the launcher).
-pub fn link_from_launcher_account() -> Result<AccountOnFile> {
-    let Some(mine) = echovrce::store::load() else {
-        bail!("Sign in on the EchoVRCE page first.");
-    };
-    let mine = echovrce::ensure(&mine)?.unwrap_or(mine);
-    let linked = echovrce::link_device(&mine.token)?;
-    save_account_from_tokens(&linked)
-}
-
-/// Removes the stored Echo-RS EchoVRCE account file and cached guild list.
-pub fn sign_out_account() {
+/// Forgets the account the servers register as, with the account file and guild list of
+/// launcher 0.14.0.
+pub fn sign_out_account() -> Result<()> {
+    let mut cfg = Config::load();
+    cfg.discord_id.clear();
+    cfg.password.clear();
     let _ = std::fs::remove_file(account_path());
     let _ = std::fs::remove_file(guilds_path());
+    cfg.save()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,48 +808,6 @@ pub struct Guild {
 
 pub fn guilds_on_file() -> Option<Vec<Guild>> {
     serde_json::from_str(&std::fs::read_to_string(guilds_path()).ok()?).ok()
-}
-
-/// Runs `echo-rust-server --account-file <path> --list-guilds` to refresh the guild list.
-/// Refuses to run while `echo-rust-server` is running to prevent refresh-token rotation races.
-pub fn refresh_guilds() -> Result<Vec<Guild>> {
-    if supervisor::is_server_running() {
-        bail!(
-            "Stop the server before refreshing guilds (running servers refresh guilds on start)."
-        );
-    }
-    let exe = server_binary().context("Download Echo-RS first before listing guilds.")?;
-    if account_on_file().is_none() {
-        bail!("Sign in to EchoVRCE first.");
-    }
-    let out = crate::core::process::command(&exe)
-        .args([
-            "--account-file",
-            &account_path().display().to_string(),
-            "--list-guilds",
-        ])
-        .current_dir(dir())
-        .env("NO_COLOR", "1")
-        .env("ERS_LOG", "warn")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("couldn't run echo-rust-server to list guilds")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !stdout.lines().any(|l| l.starts_with("GUILDS ")) {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let text = format!("{stdout}{stderr}");
-        let last = text
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("no details")
-            .trim();
-        bail!(
-            "Couldn't list your guilds: {}",
-            last.chars().take(200).collect::<String>()
-        );
-    }
-    Ok(guilds_on_file().unwrap_or_default())
 }
 
 // ---- Pure parsers & redaction ----
@@ -1077,6 +1008,41 @@ mod tests {
         assert!(args.contains(&"--allow-8v8".to_string()));
         assert!(args.contains(&"--drive".to_string()));
         assert!(!args.contains(&"--balance".to_string()));
+        // The address has a password in it: not among the arguments.
+        assert!(!args.iter().any(|a| a.contains("password")), "{args:?}");
+        assert_eq!(
+            cfg.upstream().unwrap().as_deref(),
+            Some("ws://h/serverdb?password=pw")
+        );
+    }
+
+    #[test]
+    fn registers_with_echovrce_by_discord_id_and_password() {
+        let mut cfg = Config {
+            discord_id: " 100000000000000001 ".into(),
+            password: "p&a ss=1".into(),
+            ..Default::default()
+        };
+        let upstream = cfg.upstream().unwrap().unwrap();
+        assert_eq!(
+            upstream,
+            "ws://g.echovrce.com:80/serverdb?discordid=100000000000000001&password=p%26a+ss%3D1"
+        );
+        assert!(!redact(&upstream).contains("ss%3D1"));
+        let args = cfg.args(9999, None).unwrap().join(" ");
+        assert!(!args.contains("p%26a") && !args.contains("p&a"), "{args}");
+        // Never in config.json, nor printed with the secrets.
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("p&a"));
+        let secrets = Secrets {
+            password: cfg.password.clone(),
+            ..Default::default()
+        };
+        assert!(!format!("{secrets:?}").contains("p&a"));
+
+        assert!(cfg.problems(true).is_empty());
+        cfg.password.clear();
+        assert!(cfg.upstream().is_err());
+        assert_eq!(cfg.problems(true).len(), 1);
     }
 
     #[test]

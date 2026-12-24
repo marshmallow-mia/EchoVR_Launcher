@@ -1,20 +1,18 @@
 //! EchoVRCE page: your EchoVRCE account, and echovrce.com itself inside the window.
 //!
-//! Signing in shows a code to approve on echovrce.com (opened in the browser with the code
-//! filled in); tokens can be pasted instead. The session is checked at start and every ten
-//! minutes and renewed before it runs out; when it can't be, the page and a dot on its
-//! rail icon ask to sign in again.
+//! Signing in opens echovrce.com's Discord login inside the window (Windows, macOS), or asks
+//! for your Discord ID and EchoVRCE password; tokens can be pasted instead. The session is
+//! checked at start and every ten minutes and renewed before it runs out; when it can't be,
+//! the page and a dot on its rail icon ask to sign in again.
 //!
-//! Signed in, the page shows the site (Windows, macOS), signed in too: with a second
-//! session linked for it once per account, which the site then keeps renewing itself.
+//! Signed in, the page shows the site (Windows, macOS), signed in too with the launcher's
+//! session, which the launcher alone keeps renewing.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::notices::{Action, Notice};
 use super::{hero, panel, setup, Dashboard, Page};
-use crate::core::echovrce::{self as vrce, Account, DeviceCode, Poll, Tokens};
+use crate::core::echovrce::{self as vrce, Account, Tokens};
 use crate::ui::design::{self, dz, Dr};
 use crate::ui::kit::Kit;
 use crate::ui::parts::Worker;
@@ -31,8 +29,6 @@ const CHECK_GAP: Duration = Duration::from_secs(60);
 const CLOCK_TELL_S: i64 = 300;
 /// After EchoVRCE didn't answer: when to try again.
 const RETRY_AFTER: Duration = Duration::from_secs(120);
-/// How often a sign-in code is asked about.
-const POLL_EVERY: Duration = Duration::from_secs(3);
 
 // Geometry in design pixels: the account card, and what EchoVRCE is, under the header.
 const ACCOUNT: Dr = Dr::new(137.0, 156.0, 1146.0, 470.0);
@@ -45,20 +41,16 @@ const SITE: Dr = Dr::new(104.0, 64.0, 1804.0, 1004.0);
 const ZOOMS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
 /// The page the site opens on.
 const SITE_HOME: &str = "https://echovrce.com/home";
+/// The site's login: a page with nothing but its Discord button.
+const SITE_LOGIN: &str = "https://echovrce.com/device";
 
 enum Msg {
     /// The saved session (or none).
     Loaded(Option<Tokens>),
-    /// A sign-in code, or why there is none.
-    Code(Result<DeviceCode, Failed>),
-    /// Signed in (code approved, or tokens pasted), or why not.
+    /// Signed in (with Discord, a password or pasted tokens), or why not.
     SignedIn(Result<(Tokens, Account), Failed>),
-    /// While a code waits: EchoVRCE isn't answering its polls (why), or is again (`None`).
-    Polling(Option<String>),
     /// The regular check: the renewed session if it was renewed, and the account.
     Checked(Result<(Option<Tokens>, Account), Ended>),
-    /// A session linked for the site: (account id, its tokens), or why not.
-    SiteLinked(Result<(String, Tokens), String>),
 }
 
 /// Why signing in didn't work, and whether it's because EchoVRCE isn't answering.
@@ -90,26 +82,18 @@ enum Ended {
     Unreachable(String),
 }
 
-/// A code waiting to be approved.
-pub(super) struct Signing {
-    pub code: DeviceCode,
-    pub since: Instant,
-    /// Approved in the window (the site's own page in the web view), not the browser.
-    pub here: bool,
-    cancel: Arc<AtomicBool>,
-}
-
 /// The EchoVRCE session and what the page shows about it.
 #[derive(Default)]
 pub(super) struct Vrce {
     worker: Worker<Msg>,
     pub tokens: Option<Tokens>,
     pub account: Option<Account>,
-    /// Loading the saved session, checking it, or asking for a code.
+    /// Loading the saved session, checking it, or signing in.
     pub busy: bool,
-    /// The code being asked for is approved in the window, not the browser.
-    sign_in_here: bool,
-    pub signing: Option<Signing>,
+    /// The site's Discord login is open in the window, to sign the launcher in.
+    pub signing: bool,
+    /// Counts what the web view was opened for (sign-ins, and sessions given to the site).
+    turn: u64,
     /// The session ended and couldn't be renewed: sign in again.
     pub ended: bool,
     /// A sign-in just went through (the page it was started from takes over again).
@@ -121,10 +105,8 @@ pub(super) struct Vrce {
     /// When to check the session next.
     next_check: Option<Instant>,
     loaded: bool,
-    /// Linking a session for the site.
-    pub linking_site: bool,
-    /// A finished link, for the page to open the site with.
-    pub site_linked: Option<Result<(String, Tokens), String>>,
+    /// The token the site inside the window has, and the last frame that showed it.
+    site: Option<(String, u64)>,
     /// The status bar told that the computer's clock is off.
     clock_told: bool,
 }
@@ -150,25 +132,9 @@ impl Vrce {
                     self.tokens = t;
                     self.next_check = Some(Instant::now());
                 }
-                Msg::Code(Ok(code)) => {
+                Msg::SignedIn(Err(f)) => {
                     self.busy = false;
-                    self.down = None;
-                    let here = self.sign_in_here;
-                    if !here {
-                        crate::core::platform::open_url(&vrce::approve_url(&code.code));
-                    }
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    self.wait_for_approval(ctx, &code, cancel.clone());
-                    self.signing = Some(Signing {
-                        code,
-                        since: Instant::now(),
-                        here,
-                        cancel,
-                    });
-                }
-                Msg::Code(Err(f)) | Msg::SignedIn(Err(f)) => {
-                    self.busy = false;
-                    self.signing = None;
+                    self.signing = false;
                     tracing::warn!("echovrce sign-in: {}", f.why);
                     if f.down {
                         self.down = Some(f.why.clone());
@@ -176,10 +142,9 @@ impl Vrce {
                     self.failed = Some(f.why.clone());
                     notice = Some(Notice::error(&f.why));
                 }
-                Msg::Polling(down) => self.down = down,
                 Msg::SignedIn(Ok((tokens, account))) => {
                     self.busy = false;
-                    self.signing = None;
+                    self.signing = false;
                     self.ended = false;
                     self.down = None;
                     self.failed = None;
@@ -212,10 +177,6 @@ impl Vrce {
                             .with("Sign in", Action::Page(Page::EchoVrce)),
                     );
                 }
-                Msg::SiteLinked(r) => {
-                    self.linking_site = false;
-                    self.site_linked = Some(r);
-                }
                 Msg::Checked(Err(Ended::Unreachable(why))) => {
                     self.busy = false;
                     tracing::info!("echovrce check: {why}");
@@ -234,7 +195,7 @@ impl Vrce {
             }
         }
         let due = self.next_check.is_some_and(|t| Instant::now() >= t);
-        if due && !self.busy && self.signing.is_none() {
+        if due && !self.busy && !self.signing {
             if let Some(tokens) = self.tokens.clone() {
                 self.check(ctx, tokens);
             }
@@ -276,18 +237,24 @@ impl Vrce {
         });
     }
 
-    /// Asks for a sign-in code; the browser opens on it once it's there.
-    pub(super) fn sign_in(&mut self, ctx: &egui::Context) {
-        self.start_sign_in(ctx, false);
-    }
-
-    /// Asks for a code; `here`: to approve in the window instead of the browser.
-    fn start_sign_in(&mut self, ctx: &egui::Context, here: bool) {
+    /// Signs in with the session the site's login handed over, or a password.
+    fn sign_in_with(
+        &mut self,
+        ctx: &egui::Context,
+        get: impl FnOnce() -> Result<Tokens, Failed> + Send + 'static,
+    ) {
         self.busy = true;
         self.failed = None;
-        self.sign_in_here = here;
-        self.worker.spawn(ctx, |tx| {
-            tx.send(Msg::Code(vrce::request_code().map_err(|e| Failed::of(&e))))
+        let era = vrce::store::era();
+        self.worker.spawn(ctx, move |tx| {
+            tx.send(Msg::SignedIn(get().and_then(|t| finish_sign_in(t, era))));
+        });
+    }
+
+    /// Signs in with a Discord ID and the EchoVRCE password (kept nowhere).
+    fn use_password(&mut self, ctx: &egui::Context, discord_id: String, password: String) {
+        self.sign_in_with(ctx, move || {
+            vrce::password_sign_in(&discord_id, &password).map_err(|e| Failed::of(&e))
         });
     }
 
@@ -334,60 +301,15 @@ impl Vrce {
         }
     }
 
-    /// Asks every few seconds whether `code` was approved, until it is, runs out, or is
-    /// cancelled.
-    fn wait_for_approval(&self, ctx: &egui::Context, code: &DeviceCode, cancel: Arc<AtomicBool>) {
-        let (code, until) = (code.code.clone(), Instant::now() + code.expires_in);
-        let era = vrce::store::era();
-        let mut down = false;
-        self.worker.spawn(ctx, move |tx| loop {
-            std::thread::sleep(POLL_EVERY);
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            if Instant::now() > until {
-                tx.send(Msg::SignedIn(Err(Failed::from(
-                    "The sign-in code ran out before it was approved. Try again.".to_string(),
-                ))));
-                return;
-            }
-            match vrce::poll(&code) {
-                Ok(Poll::Pending) => {
-                    if down {
-                        down = false;
-                        tx.send(Msg::Polling(None));
-                    }
-                }
-                Ok(Poll::Approved(tokens)) => {
-                    tx.send(Msg::SignedIn(finish_sign_in(tokens, era)));
-                    return;
-                }
-                // EchoVRCE not answering isn't the code's fault: ask again.
-                Err(e) if vrce::is_unavailable(&e) => {
-                    tracing::info!("echovrce sign-in: {e:#}; asking again");
-                    down = true;
-                    tx.send(Msg::Polling(Some(format!("{e:#}"))));
-                }
-                Err(e) => {
-                    tx.send(Msg::SignedIn(Err(Failed::of(&e))));
-                    return;
-                }
-            }
-        });
-    }
-
-    /// Snapshots: signed in as a made-up account, or waiting for a made-up code.
-    /// Snapshots: a code being approved in the window.
+    /// Snapshots: the site's login open in the window.
     pub(super) fn demo_here(&mut self) {
-        self.demo(false);
-        if let Some(s) = &mut self.signing {
-            s.here = true;
-        }
+        self.signing = true;
     }
 
-    pub(super) fn demo(&mut self, signed_in: bool) {
+    /// Snapshots: signed in as a made-up account.
+    pub(super) fn demo(&mut self) {
         use base64::Engine;
-        if signed_in {
+        {
             let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 3 * 3600;
             let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(format!(r#"{{"exp":{exp}}}"#));
@@ -401,16 +323,6 @@ impl Vrce {
                 display_name: "Marshmallow".into(),
                 discord_id: "100000000000000001".into(),
             });
-        } else {
-            self.signing = Some(Signing {
-                code: DeviceCode {
-                    code: "C6N4-QX7Z".into(),
-                    expires_in: Duration::from_secs(300),
-                },
-                since: Instant::now(),
-                here: false,
-                cancel: Arc::default(),
-            });
         }
     }
 
@@ -419,19 +331,13 @@ impl Vrce {
     pub(super) fn demo_down(&mut self, signed_in: bool) {
         let why = "EchoVRCE isn't answering right now (502)".to_string();
         if signed_in {
-            self.demo(true);
+            self.demo();
             self.account = None;
         } else {
             self.failed = Some(why.clone());
         }
         self.down = Some(why);
         self.loaded = true;
-    }
-
-    pub(super) fn cancel_sign_in(&mut self) {
-        if let Some(s) = self.signing.take() {
-            s.cancel.store(true, Ordering::Relaxed);
-        }
     }
 
     /// Signs in with pasted tokens: a refresh token is renewed into a session first.
@@ -441,67 +347,36 @@ impl Vrce {
         token: Option<String>,
         refresh: Option<String>,
     ) {
-        self.busy = true;
-        self.failed = None;
-        let era = vrce::store::era();
-        self.worker.spawn(ctx, move |tx| {
-            let tokens = match (token, refresh) {
-                (Some(token), refresh) => Ok(Tokens {
-                    token,
-                    refresh_token: refresh,
-                }),
-                (None, Some(rt)) => vrce::refresh(&rt).map_err(|e| {
-                    if vrce::is_signed_out(&e) {
-                        Failed::from("EchoVRCE didn't accept that refresh token.".to_string())
-                    } else {
-                        Failed::of(&e)
-                    }
-                }),
-                (None, None) => Err(Failed::from("There is no token in that.".to_string())),
-            };
-            tx.send(Msg::SignedIn(tokens.and_then(|t| finish_sign_in(t, era))));
+        self.sign_in_with(ctx, move || match (token, refresh) {
+            (Some(token), refresh) => Ok(Tokens {
+                token,
+                refresh_token: refresh,
+            }),
+            (None, Some(rt)) => vrce::refresh(&rt).map_err(|e| {
+                if vrce::is_signed_out(&e) {
+                    Failed::from("EchoVRCE didn't accept that refresh token.".to_string())
+                } else {
+                    Failed::of(&e)
+                }
+            }),
+            (None, None) => Err(Failed::from("There is no token in that.".to_string())),
         });
     }
 
-    /// Links a second session of the account for the site inside the window.
-    fn link_site(&mut self, ctx: &egui::Context) {
-        let (Some(tokens), Some(account)) = (self.tokens.clone(), self.account.clone()) else {
-            return;
-        };
-        self.linking_site = true;
-        self.worker.spawn(ctx, move |tx| {
-            let r = vrce::link_device(&tokens.token)
-                .map(|t| (account.id.clone(), t))
-                .map_err(|e| format!("{e:#}"));
-            tx.send(Msg::SiteLinked(r));
-        });
-    }
-
-    /// Ends the session here and on EchoVRCE. What is still under way for it (a renewal,
-    /// a link for the site) can't bring it back: its answers go to a worker that's gone,
-    /// and the store drops its saves.
-    pub(super) fn sign_out(&mut self, ctx: &egui::Context) {
+    /// Ends the session here. A renewal still under way for it can't bring it back: its
+    /// answer goes to a worker that's gone, and the store drops its save. (EchoVRCE has no
+    /// call to end it there: what is left of it runs out by itself.)
+    pub(super) fn sign_out(&mut self) {
         tracing::info!("echovrce: signing out");
-        self.cancel_sign_in();
         self.worker = Worker::default();
         vrce::store::forget();
-        let tokens = self.tokens.take();
+        self.tokens = None;
         self.account = None;
         self.busy = false;
+        self.signing = false;
         self.ended = false;
         self.next_check = None;
-        self.linking_site = false;
-        self.site_linked = None;
-        self.worker.spawn(ctx, move |_| {
-            let Some(t) = tokens else {
-                return;
-            };
-            match vrce::logout(&t) {
-                Ok(()) => tracing::info!("echovrce: the session ended on EchoVRCE too"),
-                // Signed out here all the same: what's left on EchoVRCE runs out.
-                Err(e) => tracing::info!("echovrce: {e:#}"),
-            }
-        });
+        self.site = None;
     }
 }
 
@@ -532,6 +407,25 @@ impl Vrce {
     pub(super) fn session(&self) -> Option<(Tokens, Account)> {
         self.tokens.clone().zip(self.account.clone())
     }
+}
+
+/// Starts signing in: the site's Discord login in the window where it can be shown, else
+/// the card for a Discord ID and password.
+pub(super) fn start_sign_in(d: &mut Dashboard) {
+    d.vrce.failed = None;
+    if web::supported() {
+        d.vrce.signing = true;
+    } else {
+        ask_password(d);
+    }
+}
+
+/// Opens the card for a Discord ID and password.
+fn ask_password(d: &mut Dashboard) {
+    d.overlay = Some(setup::Overlay::VrcePassword {
+        id: String::new(),
+        password: String::new(),
+    });
 }
 
 /// The other pages' sign-in prompt: what signing in gives (`intro`), or, while
@@ -606,7 +500,7 @@ pub(super) fn sign_in_button(
         .clicked
     {
         d.sign_in_from(d.page);
-        d.vrce.sign_in(ctx);
+        start_sign_in(d);
     }
 }
 
@@ -615,7 +509,7 @@ pub(super) fn sign_in_button(
 fn finish_sign_in(tokens: Tokens, era: u64) -> Result<(Tokens, Account), Failed> {
     let (renewed, account) = vrce::check(&tokens).map_err(|e| {
         if vrce::is_signed_out(&e) {
-            Failed::from("EchoVRCE didn't accept those tokens.".to_string())
+            Failed::from("EchoVRCE didn't accept that sign-in.".to_string())
         } else {
             Failed::of(&e)
         }
@@ -628,13 +522,16 @@ fn finish_sign_in(tokens: Tokens, era: u64) -> Result<(Tokens, Account), Failed>
 
 // ---- the page ----
 
-/// Approving the code in the window: echovrce.com's page for it fills the page, with the
-/// code, In browser instead and Cancel on its strip.
-fn approve_here(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
-    let Some(code) = d.vrce.signing.as_ref().map(|s| s.code.code.clone()) else {
+/// Signing in in the window: echovrce.com's login fills the page, with a password instead
+/// and Cancel on its strip.
+fn sign_in_here(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
+    if let Some((token, refresh)) = d.web.take_session().and_then(|t| vrce::parse_pasted(&t)) {
+        tracing::info!("echovrce: the site's login handed a session over");
+        d.web.close();
+        d.vrce.signing = false;
+        d.vrce.use_pasted(ctx, token, refresh);
         return;
-    };
-    let url = vrce::approve_url(&code);
+    }
     let header = SITE_HEADER.wider(kit.dx());
     kit.header_strip(
         dz(header.x),
@@ -664,23 +561,21 @@ fn approve_here(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         clicked
     };
     if link(kit, "vrce-here-cancel", "Cancel", "Stop signing in") {
-        d.vrce.cancel_sign_in();
+        d.vrce.signing = false;
         return;
     }
     if link(
         kit,
-        "vrce-here-browser",
-        "In browser instead",
-        "Approve the code in your browser",
+        "vrce-here-password",
+        "Use a password instead",
+        "Sign in with your Discord ID and EchoVRCE password",
     ) {
-        crate::core::platform::open_url(&url);
-        if let Some(s) = &mut d.vrce.signing {
-            s.here = false;
-        }
+        d.vrce.signing = false;
+        ask_password(d);
         return;
     }
     let what = kit.spaced_galley(
-        &format!("Approve the code {code} to sign in").to_uppercase(),
+        "SIGN IN WITH DISCORD",
         design::din(14.0),
         design::GREY,
         dz(0.5),
@@ -703,11 +598,13 @@ fn approve_here(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     );
     let (tx, ty, tw) = (dz(area.x + 30.0), dz(area.y + 30.0), dz(area.w - 60.0));
     if !d.web.is_sign_in() && d.web.error.is_none() && !d.demo {
-        d.web.open_sign_in(&url);
+        d.vrce.turn += 1;
+        d.web
+            .open_sign_in(SITE_LOGIN, &vrce::take_session_script(d.vrce.turn));
         ctx.request_repaint();
     }
     if let Some(err) = d.web.error.clone() {
-        let text = format!("echovrce.com couldn't be shown here: {err}. Use In browser instead.");
+        let text = format!("echovrce.com couldn't be shown here: {err}. Use a password instead.");
         kit.caps_text(tx, ty, tw, &text, 17.0, design::DANGER, 0.0);
     } else {
         d.web.place(kit.drect(area).shrink(dz(2.0)));
@@ -718,20 +615,19 @@ fn approve_here(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
 
 /// Signed in: the page is the site itself (snapshots show where it goes).
 fn shows_site(d: &Dashboard) -> bool {
-    let signed_in = d.vrce.account.is_some() && d.vrce.tokens.is_some() && d.vrce.signing.is_none();
+    let signed_in = d.vrce.account.is_some() && d.vrce.tokens.is_some() && !d.vrce.signing;
     signed_in && (crate::ui::web::supported() || d.demo)
 }
 
-/// The site fills the page (or its page approving a code, in the window): no status bar
+/// The site fills the page (or its login, signing in in the window): no status bar
 /// nor page header over it (it draws its own strip).
 pub(super) fn fills_page(d: &Dashboard) -> bool {
-    shows_site(d) || approving_here(d)
+    shows_site(d) || signing_here(d)
 }
 
-/// The code is approved in the window: echovrce.com's page for it fills the page.
-fn approving_here(d: &Dashboard) -> bool {
-    let here = d.vrce.signing.as_ref().is_some_and(|s| s.here);
-    here && (crate::ui::web::supported() || d.demo)
+/// The site's login fills the page, to sign the launcher in.
+fn signing_here(d: &Dashboard) -> bool {
+    d.vrce.signing && (web::supported() || d.demo)
 }
 
 /// The zoom one step in or out from `z` (or back to 100%), in percent.
@@ -787,16 +683,16 @@ fn ask_sign_out(d: &mut Dashboard) {
 
 pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     if !kit.ghost && d.dialogs.take(SIGN_OUT_KEY).is_some_and(|a| a.is_yes()) {
-        sign_out(d, ctx);
+        sign_out(d);
     }
-    let signed_in = d.vrce.account.is_some() && d.vrce.tokens.is_some() && d.vrce.signing.is_none();
-    let here = approving_here(d);
-    // Approved, cancelled or gone to the browser: the sign-in page closes.
+    let signed_in = d.vrce.account.is_some() && d.vrce.tokens.is_some() && !d.vrce.signing;
+    let here = signing_here(d);
+    // Signed in or cancelled: the login closes.
     if d.web.is_sign_in() && !here {
         d.web.close();
     }
     if here && !kit.ghost {
-        approve_here(d, kit, ctx);
+        sign_in_here(d, kit, ctx);
         return;
     }
     if shows_site(d) {
@@ -811,29 +707,11 @@ pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     panel::at_right(kit, |k| about_card(k, ABOUT));
 }
 
-/// Signs out here, on EchoVRCE, and in the site inside the window.
-fn sign_out(d: &mut Dashboard, ctx: &egui::Context) {
-    d.web.run(&vrce::site_sign_in_script("", None));
+/// Signs out here and in the site inside the window.
+fn sign_out(d: &mut Dashboard) {
+    d.web.run(&vrce::site_sign_in_script(None, 0));
     d.web.close();
-    d.state.vrce_site_account = None;
-    d.save();
-    d.vrce.sign_out(ctx);
-}
-
-/// Takes in a session linked for the site: opens the site signed in with it.
-pub(super) fn site_linked(d: &mut Dashboard) {
-    match d.vrce.site_linked.take() {
-        Some(Ok((account, tokens))) => {
-            d.state.vrce_site_account = Some(account.clone());
-            d.save();
-            d.web.open(
-                SITE_HOME,
-                &vrce::site_sign_in_script(&account, Some(&tokens)),
-            );
-        }
-        Some(Err(why)) => d.web.error = Some(why),
-        None => {}
-    }
+    d.vrce.sign_out();
 }
 
 /// The site filling the page under its strip (where the status bar is elsewhere), with
@@ -844,15 +722,13 @@ fn site(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     for e in d.web.take_events() {
         match e {
             web::Event::Zoom(z) => steps.push(z),
-            // The site lost its session and wants to sign in: it gets a new one linked
-            // from the launcher's (below, once the view is closed).
-            web::Event::SignIn if !d.vrce.linking_site => {
-                tracing::info!("echovrce site: asked to sign in, linking a new session");
+            // The site lost its session and wants to sign in: it gets the launcher's again
+            // (below), which is checked too.
+            web::Event::SignIn => {
+                tracing::info!("echovrce site: asked to sign in, giving it the session again");
                 d.web.close();
-                d.state.vrce_site_account = None;
-                d.save();
+                d.vrce.check_soon();
             }
-            web::Event::SignIn => {}
         }
     }
     for step in steps {
@@ -895,7 +771,7 @@ fn site(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         kit,
         "vrce-site-sign-out",
         "Sign out",
-        "Sign out here and on EchoVRCE (asks first)",
+        "Sign out here (asks first)",
         26.0,
     ) {
         ask_sign_out(d);
@@ -994,6 +870,22 @@ fn site(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     if kit.ghost {
         return;
     }
+    let token = d.vrce.tokens.as_ref().map(|t| t.token.clone());
+    let pass = ctx.cumulative_pass_nr();
+    // The launcher renewed the session: an open page takes the new one with its next
+    // renewal; a page come back to is opened again with it.
+    if d.web.is_open() {
+        if let (Some((had, seen)), Some(new)) = (&mut d.vrce.site, &token) {
+            if had != new && pass > *seen + 1 {
+                d.web.close();
+            } else {
+                if had != new {
+                    d.web.run(&vrce::site_renew_script(new));
+                }
+                *seen = pass;
+            }
+        }
+    }
     if d.web.is_open() {
         d.web.place(inner);
         kit.caps_text(tx, ty, tw, "Opening echovrce.com…", 17.0, design::BODY, 0.0);
@@ -1012,18 +904,18 @@ fn site(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
             .clicked
         {
             d.web.error = None;
-            d.state.vrce_site_account = None;
         }
-    } else if d.vrce.linking_site || d.demo {
+    } else if d.demo {
         kit.caps_text(tx, ty, tw, "Opening echovrce.com…", 17.0, design::BODY, 0.0);
-    } else if d.state.vrce_site_account.as_deref() == Some(account.id.as_str()) {
-        // Signed in there before: the site keeps its own session.
-        d.web
-            .open(SITE_HOME, &vrce::site_sign_in_script(&account.id, None));
+    } else if let Some(token) = token {
+        d.vrce.turn += 1;
+        d.web.open(
+            SITE_HOME,
+            &vrce::site_sign_in_script(Some(&token), d.vrce.turn),
+        );
+        d.vrce.site = Some((token, pass));
         // Placed (and made) on the next frame.
         ctx.request_repaint();
-    } else {
-        d.vrce.link_site(ctx);
     }
 }
 
@@ -1055,49 +947,9 @@ fn account_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, r: Dr) {
         clicked
     };
 
-    if let Some((code, left)) = d.vrce.signing.as_ref().map(|s| {
-        (
-            s.code.code.clone(),
-            s.code
-                .expires_in
-                .saturating_sub(s.since.elapsed())
-                .as_secs(),
-        )
-    }) {
-        // Waiting for the code to be approved.
-        k.caption(x, y, "Your sign-in code");
-        let g = k.spaced_galley(&code, design::conthrax(44.0), design::TEXT, dz(6.0), false);
-        let gh = k.put(x, y + dz(30.0), g).height();
-        let text = format!(
-            "Approve it on echovrce.com: the page opened in your browser with the code filled in. Waiting for you… ({}:{:02} left)",
-            left / 60,
-            left % 60
-        );
-        k.caps_text(
-            x,
-            y + dz(30.0) + gh + dz(20.0),
-            w,
-            &text,
-            16.0,
-            design::BODY,
-            0.0,
-        );
+    if d.vrce.busy && d.vrce.tokens.is_none() {
+        k.caps_text(x, y, w, "Signing in…", 17.0, design::BODY, 0.0);
         ctx.request_repaint_after(Duration::from_millis(500));
-        let url = vrce::approve_url(&code);
-        if button(
-            k,
-            "vrce-reopen",
-            Tone::Blue,
-            Some(Icon::Globe),
-            "Open the page again",
-            true,
-            &url,
-        ) {
-            crate::core::platform::open_url(&url);
-        }
-        if button(k, "vrce-cancel", Tone::Dark, None, "Cancel", true, "") {
-            d.vrce.cancel_sign_in();
-        }
         return;
     }
 
@@ -1176,7 +1028,7 @@ fn account_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, r: Dr) {
                 None,
                 "Sign out",
                 true,
-                "Forget this session here and end it on EchoVRCE (asks first)",
+                "Forget this session here (asks first)",
             ) {
                 ask_sign_out(d);
             }
@@ -1235,7 +1087,7 @@ fn account_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, r: Dr) {
                 None,
                 "Sign out",
                 true,
-                "Forget this session here and end it on EchoVRCE (asks first)",
+                "Forget this session here (asks first)",
             ) {
                 ask_sign_out(d);
             }
@@ -1280,7 +1132,11 @@ fn account_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, r: Dr) {
                 x,
                 ty,
                 w,
-                "Sign in with your EchoVRCE account: approve a short code on echovrce.com, and the launcher stays signed in.\n\nNew to EchoVRCE? Open EchoVRCE to see how to get started.",
+                if web::supported() {
+                    "Sign in with your EchoVRCE account: log in with Discord, and the launcher stays signed in.\n\nNew to EchoVRCE? Open EchoVRCE to see how to get started."
+                } else {
+                    "Sign in with your Discord ID and the password of your EchoVRCE account, and the launcher stays signed in.\n\nNew to EchoVRCE? Open EchoVRCE to see how to get started."
+                },
                 17.0,
                 design::BODY,
                 dz(18.0),
@@ -1293,22 +1149,22 @@ fn account_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, r: Dr) {
                 None,
                 "Sign in",
                 !busy,
-                "Get a code to approve on echovrce.com",
+                "Sign in with EchoVRCE",
             ) {
-                d.vrce.sign_in(ctx);
+                start_sign_in(d);
             }
             if web::supported()
                 && button(
                     k,
-                    "vrce-sign-in-here",
+                    "vrce-sign-in-password",
                     Tone::Dark,
                     None,
-                    "Sign in here",
+                    "Use a password…",
                     !busy,
-                    "Approve the code in the launcher instead of your browser",
+                    "Sign in with your Discord ID and EchoVRCE password instead",
                 )
             {
-                d.vrce.start_sign_in(ctx, true);
+                ask_password(d);
             }
             if button(
                 k,
@@ -1361,6 +1217,85 @@ fn about_card(k: &mut Kit, r: Dr) {
     .clicked
     {
         crate::core::platform::open_url(vrce::WEB);
+    }
+}
+
+/// "Sign in with a password": the Discord ID and the EchoVRCE password.
+pub(super) fn password_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
+    let Some(setup::Overlay::VrcePassword { id, password }) = &mut d.overlay else {
+        return;
+    };
+    let (w, h) = (dz(960.0), dz(430.0));
+    let (x, y, cw, bottom) = setup::card(k, w, h, "Sign in with a password");
+    let hint = "Your Discord ID is the long number behind your name: turn on Developer Mode in Discord, then right-click yourself and choose Copy User ID. The password is the one of your EchoVRCE account, not Discord's. It isn't saved.";
+    let th = k.caps_text(x, y, cw, hint, 17.0, design::BODY, 0.0);
+    let fy = y + th + dz(20.0);
+    let parsed = vrce::discord_id(id);
+    let invalid = !id.trim().is_empty() && parsed.is_none();
+    k.field(
+        "vrce-discord-id",
+        id,
+        x,
+        fy,
+        cw,
+        BTN_H,
+        "Discord ID",
+        invalid,
+        "Your Discord ID, a number of 17 to 20 digits",
+    );
+    k.secret_field(
+        "vrce-password",
+        password,
+        x,
+        fy + BTN_H + dz(14.0),
+        cw,
+        BTN_H,
+        "EchoVRCE password",
+        false,
+        "The password of your EchoVRCE account",
+    );
+    let by = bottom - BTN_H;
+    let uw = k.button_width("Sign in", None, BTN_H).max(140.0);
+    let cw2 = k.button_width("Cancel", None, BTN_H).max(110.0);
+    let right = x + cw;
+    if k.button(
+        "vrce-password-cancel",
+        right - cw2,
+        by,
+        cw2,
+        BTN_H,
+        Tone::Dark,
+        None,
+        "Cancel",
+        true,
+        "",
+    )
+    .clicked
+        || k.key(egui::Key::Escape)
+    {
+        d.overlay = None;
+        return;
+    }
+    let ready = parsed.is_some() && !password.is_empty();
+    let go = k
+        .button(
+            "vrce-password-use",
+            right - cw2 - 8.0 - uw,
+            by,
+            uw,
+            BTN_H,
+            Tone::Go,
+            None,
+            "Sign in",
+            ready,
+            "Sign in with these",
+        )
+        .clicked
+        || (ready && k.key(egui::Key::Enter));
+    if let (true, Some(id)) = (go && ready, parsed) {
+        let password = std::mem::take(password);
+        d.overlay = None;
+        d.vrce.use_password(ctx, id, password);
     }
 }
 

@@ -6,10 +6,7 @@ use std::net::UdpSocket;
 
 use serde::Serialize;
 
-use super::{
-    account_on_file, guilds_on_file, parse_tunnels, server_binary, updater, BackendState, Config,
-    SignIn,
-};
+use super::{guilds_on_file, parse_tunnels, server_binary, updater, BackendState, Config, SignIn};
 
 /// The Windows Firewall rule name used by `core::elevation::allow_server_ports`.
 pub const FIREWALL_RULE: &str = "Echo VR servers (Echo VR Launcher)";
@@ -93,13 +90,8 @@ fn binary_check() -> Check {
 
 fn connection_check(cfg: &Config) -> Check {
     match cfg.sign_in {
-        SignIn::Discord => match account_on_file() {
-            Some(acc) => {
-                let who = if acc.username.is_empty() {
-                    acc.discord_id.clone()
-                } else {
-                    acc.username.clone()
-                };
+        SignIn::Discord => match cfg.account() {
+            Some(id) => {
                 let host_count = guilds_on_file()
                     .map(|g| g.iter().filter(|x| x.host).count())
                     .unwrap_or(0);
@@ -111,18 +103,18 @@ fn connection_check(cfg: &Config) -> Check {
                 check(
                     "Connection",
                     Level::Good,
-                    format!("Signed in to EchoVRCE as {who}.{extra}"),
+                    format!("The servers register with EchoVRCE as Discord ID {id}.{extra}"),
                     Fix::None,
                 )
             }
             None => check(
                 "Connection",
                 Level::Bad,
-                "Not signed in to EchoVRCE. Sign in with Discord or use your launcher account.",
+                "No EchoVRCE account yet. Enter your Discord ID and EchoVRCE password.",
                 Fix::SignIn,
             ),
         },
-        SignIn::Config => match cfg.parse_backend(false) {
+        SignIn::Config => match cfg.parse_backend() {
             BackendState::Ok(url) => check(
                 "Connection",
                 Level::Good,

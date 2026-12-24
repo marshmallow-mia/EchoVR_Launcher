@@ -196,8 +196,6 @@ pub struct LauncherState {
     pub quest_ip: Option<String>,
     /// Reach the Quest's ADB over the network too (turned on over USB once).
     pub quest_adb_network: bool,
-    /// The EchoVRCE account echovrce.com inside the launcher was signed in for.
-    pub vrce_site_account: Option<String>,
     /// Linux: the Steam shortcut that starts Echo VR (its appid), once set up.
     pub linux_appid: Option<u32>,
     /// Linux: the launcher let the Flatpak Steam start programs outside its sandbox (its
@@ -391,7 +389,6 @@ impl Default for LauncherState {
             show_launch_options: false,
             quest_ip: None,
             quest_adb_network: false,
-            vrce_site_account: None,
             linux_appid: None,
             steam_flatpak_override: false,
             windows_appid: None,

@@ -6,7 +6,7 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
-use super::{api, call, message, SignedOut, WEB};
+use super::{call, message, SignedOut, API, WEB};
 
 // ---- reading answers ----
 
@@ -49,10 +49,9 @@ fn send(token: &str, method: reqwest::Method, url: &str) -> Result<Value> {
 }
 
 fn rpc(token: &str, name: &str, payload: Value) -> Result<Value> {
-    let a = api()?;
     let (status, body) = call(
         reqwest::Method::POST,
-        &format!("{}/rpc/{name}?unwrap", a.base),
+        &format!("{}/rpc/{name}?unwrap", API),
         Some(&payload),
         Some(&format!("Bearer {token}")),
     )?;
@@ -381,11 +380,10 @@ fn merge_matches(mut list: Vec<Match>, with: Vec<Match>) -> Vec<Match> {
 /// The running matches, the fullest first: the public status's (with their players),
 /// and the session's list for any it hasn't caught yet. `with_empty`: the empty ones too.
 pub fn matches(token: &str, with_empty: bool) -> Result<Vec<Match>> {
-    let a = api()?;
     let min = if with_empty { "&min_size=0" } else { "" };
     let listed = get(
         token,
-        &format!("{}/match?limit=100&authoritative=true{min}", a.base),
+        &format!("{}/match?limit=100&authoritative=true{min}", API),
     )
     .map(|body| {
         body.get("matches")
@@ -536,14 +534,13 @@ pub fn guild_names(token: &str, ids: &[String]) -> Result<Vec<(String, String)>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let a = api()?;
     let list: Vec<String> = ids
         .iter()
         .map(|i| url::form_urlencoded::byte_serialize(i.as_bytes()).collect())
         .collect();
     let body = get(
         token,
-        &format!("{}/rpc/guildgroup?ids={}&unwrap", a.base, list.join(",")),
+        &format!("{}/rpc/guildgroup?ids={}&unwrap", API, list.join(",")),
     )?;
     Ok(body
         .get("guild_groups")
@@ -767,8 +764,7 @@ pub fn parse_friends(body: &Value) -> Vec<Friend> {
 
 /// Your friends, and the requests you sent and got (not the players you blocked).
 pub fn friends(token: &str) -> Result<Vec<Friend>> {
-    let a = api()?;
-    get(token, &format!("{}/friend?limit=500", a.base)).map(|b| {
+    get(token, &format!("{}/friend?limit=500", API)).map(|b| {
         let mut f = parse_friends(&b);
         f.retain(|f| f.state != FriendState::Blocked && !f.user_id.is_empty());
         f
@@ -777,24 +773,22 @@ pub fn friends(token: &str) -> Result<Vec<Friend>> {
 
 /// Asks player `user_id` to be your friend, or accepts their request.
 pub fn add_friend(token: &str, user_id: &str) -> Result<()> {
-    let a = api()?;
     let id: String = url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect();
     send(
         token,
         reqwest::Method::POST,
-        &format!("{}/friend?ids={id}", a.base),
+        &format!("{}/friend?ids={id}", API),
     )
     .map(|_| ())
 }
 
 /// Removes friend `user_id`, or turns down or takes back a request.
 pub fn remove_friend(token: &str, user_id: &str) -> Result<()> {
-    let a = api()?;
     let id: String = url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect();
     send(
         token,
         reqwest::Method::DELETE,
-        &format!("{}/friend?ids={id}", a.base),
+        &format!("{}/friend?ids={id}", API),
     )
     .map(|_| ())
 }
@@ -855,7 +849,20 @@ pub fn search(token: &str, text: &str) -> Result<Vec<Found>> {
     let Some(pattern) = search_pattern(text) else {
         return Ok(Vec::new());
     };
-    rpc(token, "account/search", json!({ "display_name": pattern })).map(|b| parse_found(&b))
+    let url = format!(
+        "{API}/rpc/account/search?unwrap&limit=10&display_name={}",
+        url::form_urlencoded::byte_serialize(pattern.as_bytes()).collect::<String>()
+    );
+    let (status, body) = call(
+        reqwest::Method::GET,
+        &url,
+        None,
+        Some(&format!("Bearer {token}")),
+    )?;
+    if status == 404 {
+        bail!("EchoVRCE's new servers can't find players yet");
+    }
+    answer(status, body).map(|b| parse_found(&b))
 }
 
 /// The match a friend is in, from the server list.
@@ -928,7 +935,6 @@ pub fn pending_invites(token: &str) -> Result<Vec<Invite>> {
         .map(|i| i.sender_id.clone())
         .collect();
     if !unnamed.is_empty() {
-        let a = api()?;
         let q: Vec<String> = unnamed
             .iter()
             .map(|id| {
@@ -938,7 +944,7 @@ pub fn pending_invites(token: &str) -> Result<Vec<Invite>> {
                 )
             })
             .collect();
-        if let Ok(body) = get(token, &format!("{}/user?{}", a.base, q.join("&"))) {
+        if let Ok(body) = get(token, &format!("{}/user?{}", API, q.join("&"))) {
             let names = parse_users(&body);
             for i in &mut invites {
                 if let Some((_, n)) = names.iter().find(|(id, _)| *id == i.sender_id) {
