@@ -111,7 +111,10 @@ fn prepare_inner(state: &LauncherState, v: &InstalledVersion) -> Result<(), Fail
         // EchoLoader 2 loads the mods beside it: EVR-Runtime starts only plugins written for
         // it (`EvrPluginStart`), and the catalogue's (Asset Patches, GPU Rating, EchoXR
         // Hands) have nEVR's plugin interface, which EchoLoader 2 speaks.
-        relay::ensure_live_loader(v, false, &cancel, &mut |_| {}).map_err(fail(Part::Mods))?;
+        // Flat needs EchoRelay's patch there too: only it knows `-windowed` (no headset, in a
+        // window), and the game refuses `-noovr` alone.
+        let flat = state.profile.runtime == super::store::Runtime::Flat;
+        relay::ensure_live_loader(v, flat, &cancel, &mut |_| {}).map_err(fail(Part::Mods))?;
         mods::before_start(v, hands, &mods::Servers::of(state), &state.holds)
             .map_err(fail(Part::Mods))?;
     }

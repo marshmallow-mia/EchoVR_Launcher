@@ -16,9 +16,12 @@ use super::launcher::mods;
 use super::launcher::update_check::Channel;
 use super::manifest::Manifest;
 
-/// The launcher's live PC update: the community update channel without nEVR.
-/// Mods are loaded separately through EchoLoader 2 (`BugSplat64.dll`).
-pub const PC_MANIFEST_URL: &str = "https://release.echovr.de/updates/update.manifest";
+/// The launcher's live PC update: the community update for a game with EVR-Runtime. Mods
+/// are loaded separately through EchoLoader 2 (`BugSplat64.dll`), so it takes out the old
+/// EchoLoader (`dbgcore.dll`) that `updates/` brings: with both, every mod loads twice.
+pub const PC_MANIFEST_URL: &str = "https://release.echovr.de/updates-evr/update.manifest";
+/// The live PC update of launchers before nEVR, which the catalogue still names.
+const OLD_MANIFEST_URL: &str = "https://release.echovr.de/updates/update.manifest";
 /// The launcher channels' overlays on the live PC update. A channel replaces main's files
 /// only where it has a replacement: its folder holds just those files and a manifest of
 /// just their lines; a channel without a folder (404) is exactly main. Alpha takes beta's
@@ -194,7 +197,7 @@ fn pick_channel(env: Option<&str>, config: Option<&str>) -> Option<(String, &'st
 }
 
 /// `url`, or for the live PC update the channel [`channel_override`] names.
-/// Any retired `updates-nevr` URL is redirected to the non-nEVR [`PC_MANIFEST_URL`].
+/// A retired `updates-nevr` URL and the old live update are redirected to it.
 pub fn manifest_for(url: &str) -> String {
     let lower = url.to_ascii_lowercase();
     let moved = if RETIRED_NEVR_PREFIXES.iter().any(|p| lower.starts_with(p)) {
@@ -203,7 +206,10 @@ pub fn manifest_for(url: &str) -> String {
         url.strip_prefix(FILES_UPDATES)
             .map(|rest| format!("{RELEASE_UPDATES}{rest}"))
     };
-    let url = moved.as_deref().unwrap_or(url);
+    let url = match moved.as_deref().unwrap_or(url) {
+        OLD_MANIFEST_URL => PC_MANIFEST_URL,
+        other => other,
+    };
     if url == PC_MANIFEST_URL {
         if let Some((o, _)) = channel_override() {
             return o;
@@ -839,6 +845,7 @@ mod tests {
             "https://files.echovr.de/updates-nevr/update.manifest",
             "https://release.echovr.de/updates-nevr-beta/update.manifest",
             "https://files.echovr.de/updates/update.manifest",
+            "https://release.echovr.de/updates/update.manifest",
         ] {
             assert_eq!(manifest_for(old), PC_MANIFEST_URL);
         }
@@ -910,7 +917,7 @@ mod tests {
         );
         assert_eq!(
             m.url_for(by("plugins/NvrAssetPatches.dll")),
-            "https://release.echovr.de/updates/plugins/NvrAssetPatches.dll"
+            "https://release.echovr.de/updates-evr/plugins/NvrAssetPatches.dll"
         );
         assert!(text.starts_with(&main) && text.contains(BETA_OVERLAY));
         let alpha = format!("add new.dll {}\n", sha('e'));

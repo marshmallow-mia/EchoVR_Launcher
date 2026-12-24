@@ -2112,7 +2112,8 @@ pub fn ensure_required(
 /// pack or launcher plugin points at a custom Nakama server. With mods off only the
 /// required plugins are mirrored (NvrAssetPatches then loads only its required patches).
 /// A plugin the launcher added whose file no longer matches the checksum it noted is
-/// left out.
+/// left out. EchoRelay's patch stays when it is there: `ready` puts it in for Flat, and
+/// takes it out again.
 pub fn prepare(v: &InstalledVersion, servers: &Servers) -> Result<()> {
     let overlay = Overlay::read(&choices_path(v));
     let catalog = ModCatalog::cached();
@@ -2142,7 +2143,7 @@ pub fn prepare(v: &InstalledVersion, servers: &Servers) -> Result<()> {
     ) {
         tracing::warn!("why plugins were left out not kept: {e:#}");
     }
-    super::relay::sync_live_mods(v, &lines, false)
+    super::relay::sync_live_mods(v, &lines, true)
 }
 
 /// Before starting the live build `v` on an EchoRelay server: applies EchoXR Hands,
