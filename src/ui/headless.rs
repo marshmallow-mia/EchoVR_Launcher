@@ -268,7 +268,7 @@ fn uwu_trigger() {
         }
     };
     // (Logical pixels in the 1280×720 window.) Settings' Extra arguments field.
-    click(&mut harness, 276.0, 489.0);
+    click(&mut harness, 276.0, 456.0);
     harness.event(Event::Text("uwux".into()));
     harness.run_steps(3);
     assert!(!super::uwu::on(), "\"uwux\" isn't the word");
