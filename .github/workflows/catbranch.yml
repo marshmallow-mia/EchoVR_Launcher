@@ -1,0 +1,37 @@
+# A Windows zip to test for every push to Catbranch, as a prerelease of its own
+# (`catbranch-<version>-<run>`). The zip has the layout of a shipped one (scripts/package.sh).
+name: Catbranch test build
+
+on:
+  push:
+    branches: [Catbranch]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="catbranch-$V-${{ github.run_number }}"
+          zip="Echo_VR_Launcher-$V-windows.zip"
+          scripts/package.sh windows "$zip"
+          sha256sum "$zip" > SHA256SUMS
+          gh release create "$tag" "$zip" SHA256SUMS --target "$GITHUB_SHA" --prerelease \
+            --title "Echo VR Launcher $V, Catbranch test build ${{ github.run_number }}" \
+            --notes "Test build with EVR-Runtime as the game's mod loader. Unzip it anywhere and start EchoVR_Launcher.exe. Mods page: Join beta gets EVR-Runtime's DevTest builds."

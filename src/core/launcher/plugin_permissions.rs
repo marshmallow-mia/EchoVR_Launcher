@@ -30,9 +30,6 @@ pub struct Permissions {
     /// Sets the server Echo VR plays on (the launcher asks every time).
     #[serde(skip_serializing_if = "is_false")]
     pub game_server: bool,
-    /// Writes a game server's setup into Echo VR's folder (the launcher asks every time).
-    #[serde(skip_serializing_if = "is_false")]
-    pub host: bool,
     /// Starts Echo VR.
     #[serde(skip_serializing_if = "is_false")]
     pub play: bool,
@@ -48,7 +45,7 @@ pub struct Permissions {
 /// The services a schema 2 plugin can ask for: (name, what it does, for the player).
 pub const SERVICES: &[(&str, &str)] = &[(
     "server-host",
-    "Run game servers on this PC: start and stop them, open their ports in the firewall, and link an EchoVRCE account for them",
+    "Download and run Echo-RS game servers on this PC, check ports/firewall, and view their console",
 )];
 
 fn is_false(b: &bool) -> bool {
@@ -105,10 +102,6 @@ impl Permissions {
                         [name, address, key, discord_id, display_name, password]
                             .map(String::as_str),
                     );
-                }
-                Step::Host { fields, .. } => {
-                    p.host = true;
-                    templates.extend(fields.values().map(String::as_str));
                 }
                 _ => {}
             }
@@ -181,7 +174,6 @@ impl Permissions {
             relay: self.relay && !granted.relay,
             relay_password: self.relay_password && !granted.relay_password,
             game_server: self.game_server && !granted.game_server,
-            host: self.host && !granted.host,
             play: self.play && !granted.play,
             echoxr: self.echoxr && !granted.echoxr,
             services: self
@@ -200,7 +192,6 @@ impl Permissions {
             relay: self.relay || other.relay,
             relay_password: self.relay_password || other.relay_password,
             game_server: self.game_server || other.game_server,
-            host: self.host || other.host,
             play: self.play || other.play,
             echoxr: self.echoxr || other.echoxr,
             services: self.services.union(&other.services).cloned().collect(),
@@ -219,7 +210,6 @@ impl Permissions {
             relay: self.relay && granted.relay,
             relay_password: self.relay_password && granted.relay_password,
             game_server: self.game_server && granted.game_server,
-            host: self.host && granted.host,
             play: self.play && granted.play,
             echoxr: self.echoxr && granted.echoxr,
             services: self
@@ -256,9 +246,6 @@ impl Permissions {
         }
         if self.game_server {
             out.push("Change the server Echo VR plays on (it asks you every time)".into());
-        }
-        if self.host {
-            out.push("Set up a game server in Echo VR's folder (it asks you every time)".into());
         }
         if self.echoxr {
             out.push("Change EchoXR's settings in every installed version".into());
@@ -399,11 +386,6 @@ mod tests {
         ));
         assert!(game_server.game_server && game_server.relay_password);
         assert!(game_server.servers.is_empty() && !game_server.typed_servers);
-        let host = of(include_str!(
-            "../../../docs/plugins/server-host/plugin.json"
-        ));
-        assert!(host.services.contains("server-host"));
-        assert_eq!(host.lines().len(), 1);
     }
 
     #[test]

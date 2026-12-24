@@ -41,11 +41,6 @@ pub fn downloads_dir() -> PathBuf {
     cache_dir().join("downloads")
 }
 
-/// Scratch space for short-lived files.
-pub fn temp_dir() -> PathBuf {
-    cache_dir().join("tmp")
-}
-
 /// Per-user application data (launcher state, logs).
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()

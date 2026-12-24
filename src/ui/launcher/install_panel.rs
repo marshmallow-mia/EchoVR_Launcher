@@ -223,25 +223,10 @@ fn actions(
         return;
     }
     let ok = files_ok(d, v);
-    // Host-only mode has no Play page: the selected live build is the one the servers run
-    // (unless Server host settings name another), so the button selects it there.
-    let host_only = d.state.host_only;
-    let chosen = d.state.selected.as_deref() == Some(v.id.as_str());
-    let live = v.publisher_lock.is_none();
-    let (label, enabled, tip) = match (ok, host_only) {
-        (false, _) => ("Play", false, "The game files are missing"),
-        (true, false) => ("Play", true, "Select this version and go to Play"),
-        (true, true) if !live => ("Use", false, "Event builds can't host servers"),
-        (true, true) if chosen => (
-            "Use",
-            false,
-            "The servers run this build, unless Server host settings name another",
-        ),
-        (true, true) => (
-            "Use",
-            true,
-            "Run the servers on this build, unless Server host settings name another",
-        ),
+    let (label, enabled, tip) = if ok {
+        ("Play", true, "Select this version and go to Play")
+    } else {
+        ("Play", false, "The game files are missing")
     };
     let play_w = dz(PLAY_W);
     if k.button(
@@ -258,12 +243,7 @@ fn actions(
     )
     .clicked
     {
-        if host_only {
-            d.state.selected = Some(v.id.clone());
-            d.save();
-        } else {
-            play_version(d, &v.id);
-        }
+        play_version(d, &v.id);
     }
     let mx = x + play_w + dz(ACTION_GAP);
     versions::manage_menu(d, k, ctx, v, mx, y, dz(MANAGE_W), h);
@@ -451,17 +431,14 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
             Ok(apk) => (format!("Installed: {apk}"), design::TEXT),
             Err(note) => (note.clone(), design::GREY),
         };
-        // Save logs and Reinstall beside it, once it is there.
+        // Save logs beside it, once Echo VR is installed on the headset.
         let logs = h.echo.is_ok();
-        let (lw, rw) = if logs {
-            (
-                k.button_width("Save logs", Some(Icon::Folder), dz(ACTION_H)),
-                k.button_width("Reinstall", Some(Icon::Refresh), dz(ACTION_H)),
-            )
+        let lw = if logs {
+            k.button_width("Save logs", Some(Icon::Folder), dz(ACTION_H))
         } else {
-            (0.0, 0.0)
+            0.0
         };
-        let text_w = right - tx - if logs { lw + rw + dz(24.0) } else { 0.0 };
+        let text_w = right - tx - if logs { lw + dz(12.0) } else { 0.0 };
         let text_h: f32 = k
             .caps_block(&text, 16.0, color, text_w)
             .iter()
@@ -474,23 +451,6 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         let free = !d.quest_busy && d.busy_with(&[super::Res::Quest]).is_none();
         if logs
             && k.button(
-                "quest-reinstall",
-                right - lw - dz(12.0) - rw,
-                ey + (echo_h - dz(ACTION_H)) / 2.0,
-                rw,
-                dz(ACTION_H),
-                Tone::Dark,
-                Some(Icon::Refresh),
-                "Reinstall",
-                free,
-                "Take Echo VR off your Quest and install it again, with the game data. Your settings are copied off first and put back",
-            )
-            .clicked
-        {
-            super::setup::ask_quest_install(d);
-        }
-        if logs
-            && k.button(
                 "quest-logs",
                 right - lw,
                 ey + (echo_h - dz(ACTION_H)) / 2.0,
@@ -500,7 +460,7 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
                 Some(Icon::Folder),
                 "Save logs",
                 free,
-                "Copy Echo VR's and nEVR's logs from the headset into a folder on this PC, and open it. Upload logs takes them from a connected Quest by itself.",
+                "Copy Echo VR's logs from the headset into a folder on this PC, and open it. Upload logs takes them from a connected Quest by itself.",
             )
             .clicked
         {

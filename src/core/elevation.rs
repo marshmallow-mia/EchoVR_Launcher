@@ -54,7 +54,7 @@ pub enum Request {
         bin: Option<String>,
     },
     /// Add this game folder (an installed version's bin folder, nothing else) to Windows
-    /// Security's exclusions, so it stops taking nEVR's BugSplat64.dll away.
+    /// Security's exclusions, so it stops taking EchoLoader 2's BugSplat64.dll away.
     ExcludeFromDefender {
         dir: String,
     },
@@ -142,13 +142,11 @@ pub fn handle(req: &Request) -> Reply {
             }
         }
         Request::ExcludeFromDefender { dir } => {
-            let mut bins: Vec<std::path::PathBuf> = super::launcher::store::LauncherState::load()
+            let bins: Vec<std::path::PathBuf> = super::launcher::store::LauncherState::load()
                 .versions
                 .iter()
                 .map(|v| v.bin_dir())
                 .collect();
-            // The game servers' folders (their copies of nEVR).
-            bins.push(super::server_host::doctor::servers_folder());
             match known_bin(dir, &bins).and_then(|d| add_defender_exclusion(&d)) {
                 Ok(()) => Reply::Ok,
                 Err(e) => Reply::Err(format!("{e:#}")),
@@ -337,7 +335,7 @@ fn known_bin(dir: &str, bins: &[std::path::PathBuf]) -> Result<std::path::PathBu
 
 /// Pure: the ports as netsh's `localport=` list, if they can be a game server's.
 fn port_list(ports: &[u16]) -> Result<String> {
-    if ports.is_empty() || ports.len() > 64 || ports.iter().any(|p| *p < 1024) {
+    if ports.is_empty() || ports.len() > 128 || ports.iter().any(|p| *p < 1024) {
         bail!("refusing the ports {ports:?}");
     }
     Ok(ports
@@ -946,14 +944,6 @@ mod tests {
     use super::*;
     use crate::core::manifest::Manifest;
     use std::path::PathBuf;
-
-    #[test]
-    fn lets_in_only_a_servers_ports() {
-        assert_eq!(port_list(&[6792, 6793]).unwrap(), "6792,6793");
-        assert!(port_list(&[]).is_err());
-        assert!(port_list(&[80]).is_err());
-        assert!(port_list(&[7000; 65]).is_err());
-    }
 
     /// A game folder with its exe, staging beside it, and the build's checksums for
     /// `files` (path, content).

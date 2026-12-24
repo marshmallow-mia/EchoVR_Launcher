@@ -860,12 +860,18 @@ impl Kit<'_> {
             return None;
         }
         let w = anchor.width();
-        let h = items.iter().map(MenuItem::height).sum::<f32>() + 8.0;
+        let full_h = items.iter().map(MenuItem::height).sum::<f32>() + 8.0;
         let screen = self.ui.ctx().content_rect();
+        let max_h = (screen.height() - 32.0).clamp(120.0, 420.0);
+        let scrollable = full_h > max_h;
+        let h = if scrollable { max_h } else { full_h };
         let pos = if anchor.max.y + 6.0 + h <= screen.max.y {
             pos2(anchor.min.x, anchor.max.y + 6.0)
         } else {
-            pos2(anchor.min.x, anchor.min.y - 6.0 - h)
+            pos2(
+                anchor.min.x,
+                (anchor.min.y - 6.0 - h).max(screen.min.y + 8.0),
+            )
         };
         let popup = Rect::from_min_size(pos, vec2(w, h));
         let ctx = self.ui.ctx().clone();
@@ -882,120 +888,142 @@ impl Kit<'_> {
                     Color32::from_black_alpha(90),
                 );
                 p.rect_filled(rect, dz(6.0), design::POPUP);
-                let mut y = rect.min.y + 4.0;
-                for (i, item) in items.iter().enumerate() {
-                    let rr = Rect::from_min_size(
-                        pos2(rect.min.x + 4.0, y),
-                        vec2(w - 8.0, item.height()),
-                    );
-                    y += item.height();
-                    match item {
-                        MenuItem::Divider => {
-                            ui.painter().hline(
-                                rr.x_range().shrink(8.0),
-                                rr.center().y,
-                                Stroke::new(1.0, Color32::from_white_alpha(40)),
-                            );
-                        }
-                        MenuItem::Row {
-                            label,
-                            tip,
-                            enabled,
-                        } => {
-                            let sense = if *enabled {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            };
-                            let mut resp = ui.interact(rr, open_id.with(i), sense);
-                            if !tip.is_empty() {
-                                resp = resp.on_hover_text(super::uwu::text(tip).into_owned());
-                            }
-                            if resp.hovered() && *enabled {
-                                ui.painter().rect_filled(rr, R, design::BLUE);
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let color = if *enabled {
-                                design::TEXT
-                            } else {
-                                Color32::from_gray(120)
-                            };
-                            let g = ui.ctx().fonts_mut(|f| {
-                                let mut job = LayoutJob::default();
-                                job.append(
-                                    &super::uwu::text(label).to_uppercase(),
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: design::din(18.0),
-                                        color,
-                                        extra_letter_spacing: SPACING,
-                                        ..Default::default()
-                                    },
+                let inner = Rect::from_min_max(
+                    pos2(rect.min.x + 4.0, rect.min.y + 4.0),
+                    pos2(rect.max.x - 4.0, rect.max.y - 4.0),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                let draw_items = |ui: &mut egui::Ui, picked: &mut Option<usize>| {
+                    let row_w = ui.available_width();
+                    for (i, item) in items.iter().enumerate() {
+                        let (rr, _) =
+                            ui.allocate_exact_size(vec2(row_w, item.height()), Sense::hover());
+                        match item {
+                            MenuItem::Divider => {
+                                ui.painter().hline(
+                                    rr.x_range().shrink(8.0),
+                                    rr.center().y,
+                                    Stroke::new(1.0, Color32::from_white_alpha(40)),
                                 );
-                                job.wrap =
-                                    egui::text::TextWrapping::truncate_at_width(rr.width() - 24.0);
-                                f.layout_job(job)
-                            });
-                            super::cuts::note(&g, label);
-                            let gy = rr.center().y - g.size().y / 2.0;
-                            ui.painter().galley(pos2(rr.min.x + 12.0, gy), g, color);
-                            if resp.clicked() && *enabled {
-                                picked = Some(i);
                             }
-                        }
-                        MenuItem::Pick {
-                            label,
-                            detail,
-                            detail_color,
-                            checked,
-                            tip,
-                        } => {
-                            let mut resp = ui.interact(rr, open_id.with(i), Sense::click());
-                            if !tip.is_empty() {
-                                resp = resp.on_hover_text(super::uwu::text(tip).into_owned());
+                            MenuItem::Row {
+                                label,
+                                tip,
+                                enabled,
+                            } => {
+                                let sense = if *enabled {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                };
+                                let mut resp = ui.interact(rr, open_id.with(i), sense);
+                                if !tip.is_empty() {
+                                    resp = resp.on_hover_text(super::uwu::text(tip).into_owned());
+                                }
+                                if resp.hovered() && *enabled {
+                                    ui.painter().rect_filled(rr, R, design::BLUE);
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let color = if *enabled {
+                                    design::TEXT
+                                } else {
+                                    Color32::from_gray(120)
+                                };
+                                let g = ui.ctx().fonts_mut(|f| {
+                                    let mut job = LayoutJob::default();
+                                    job.append(
+                                        &super::uwu::text(label).to_uppercase(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: design::din(18.0),
+                                            color,
+                                            extra_letter_spacing: SPACING,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                        rr.width() - 24.0,
+                                    );
+                                    f.layout_job(job)
+                                });
+                                super::cuts::note(&g, label);
+                                let gy = rr.center().y - g.size().y / 2.0;
+                                ui.painter().galley(pos2(rr.min.x + 12.0, gy), g, color);
+                                if resp.clicked() && *enabled {
+                                    *picked = Some(i);
+                                }
                             }
-                            let hot = resp.hovered();
-                            if hot {
-                                ui.painter().rect_filled(rr, R, design::BLUE);
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            // The label over its note, and a check on the right.
-                            let cs = 14.0;
-                            let right = rr.max.x - 12.0 - cs;
-                            if *checked {
-                                let o = pos2(right, rr.center().y - cs / 2.0);
-                                let p = |fx: f32, fy: f32| o + vec2(cs * fx, cs * fy);
-                                ui.painter().add(egui::Shape::line(
-                                    vec![p(0.15, 0.5), p(0.4, 0.78), p(0.88, 0.2)],
-                                    Stroke::new(2.0, design::TEXT),
-                                ));
-                            }
-                            let tw = right - 10.0 - rr.min.x - 12.0;
-                            let g = caps_line(ui.ctx(), label, design::din(17.0), design::TEXT, tw);
-                            let note = caps_line(
-                                ui.ctx(),
+                            MenuItem::Pick {
+                                label,
                                 detail,
-                                design::din(13.0),
-                                if hot { design::TEXT } else { *detail_color },
-                                tw,
-                            );
-                            let note_h = if detail.is_empty() {
-                                0.0
-                            } else {
-                                note.size().y
-                            };
-                            let top = rr.center().y - (g.size().y + note_h) / 2.0;
-                            let x = rr.min.x + 12.0;
-                            if note_h > 0.0 {
-                                ui.painter()
-                                    .galley(pos2(x, top + g.size().y), note, design::TEXT);
-                            }
-                            ui.painter().galley(pos2(x, top), g, design::TEXT);
-                            if resp.clicked() {
-                                picked = Some(i);
+                                detail_color,
+                                checked,
+                                tip,
+                            } => {
+                                let mut resp = ui.interact(rr, open_id.with(i), Sense::click());
+                                if !tip.is_empty() {
+                                    resp = resp.on_hover_text(super::uwu::text(tip).into_owned());
+                                }
+                                let hot = resp.hovered();
+                                if hot {
+                                    ui.painter().rect_filled(rr, R, design::BLUE);
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                // The label over its note, and a check on the right.
+                                let cs = 14.0;
+                                let right = rr.max.x - 12.0 - cs;
+                                if *checked {
+                                    let o = pos2(right, rr.center().y - cs / 2.0);
+                                    let p = |fx: f32, fy: f32| o + vec2(cs * fx, cs * fy);
+                                    ui.painter().add(egui::Shape::line(
+                                        vec![p(0.15, 0.5), p(0.4, 0.78), p(0.88, 0.2)],
+                                        Stroke::new(2.0, design::TEXT),
+                                    ));
+                                }
+                                let tw = right - 10.0 - rr.min.x - 12.0;
+                                let g =
+                                    caps_line(ui.ctx(), label, design::din(17.0), design::TEXT, tw);
+                                let note = caps_line(
+                                    ui.ctx(),
+                                    detail,
+                                    design::din(13.0),
+                                    if hot { design::TEXT } else { *detail_color },
+                                    tw,
+                                );
+                                let note_h = if detail.is_empty() {
+                                    0.0
+                                } else {
+                                    note.size().y
+                                };
+                                let top = rr.center().y - (g.size().y + note_h) / 2.0;
+                                let x = rr.min.x + 12.0;
+                                if note_h > 0.0 {
+                                    ui.painter().galley(
+                                        pos2(x, top + g.size().y),
+                                        note,
+                                        design::TEXT,
+                                    );
+                                }
+                                ui.painter().galley(pos2(x, top), g, design::TEXT);
+                                if resp.clicked() {
+                                    *picked = Some(i);
+                                }
                             }
                         }
                     }
+                };
+                child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                if scrollable {
+                    egui::ScrollArea::vertical()
+                        .id_salt(open_id.with("scroll"))
+                        .max_height(inner.height())
+                        .auto_shrink([false, false])
+                        .show(&mut child, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                            draw_items(ui, &mut picked);
+                        });
+                } else {
+                    draw_items(&mut child, &mut picked);
                 }
             });
         let rim = Kit::rim_shape(popup, dz(6.0), 1.5);

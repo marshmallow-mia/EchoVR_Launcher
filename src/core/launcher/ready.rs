@@ -1,9 +1,10 @@
 //! An installed version's folder ready to play, however Echo VR is started: PLAY, `--play`
 //! (Steam's library, WiVRn's list, a desktop entry), or `echovr.exe` / `EchoXR.exe` started
-//! by something else. What a start needs on disk (nEVR's `config.yaml` with the mods and
-//! the server, the required mods, EchoRelay's or the classic lobbies' files, EchoXR and its
-//! copy of the game) is written whenever it changes, not only at PLAY: the launcher's
-//! window and tray keep it ([`fingerprint`] says when), and every start writes it once more.
+//! by something else. What a start needs on disk (EchoLoader 2, `plugins-active/`,
+//! `echoloader.local.json`, `_local/config.json`, required mods, EchoRelay's or the classic
+//! lobbies' files, EchoXR and its copy of the game) is written whenever it changes, not
+//! only at PLAY: the launcher's window and tray keep it ([`fingerprint`] says when), and
+//! every start writes it once more.
 
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -30,12 +31,10 @@ pub enum Part {
     EchoRelay,
     /// The mods beside EchoRelay's patch there.
     EchoRelayMods,
-    /// The live build with nEVR: `config.yaml`, the required mods, the sign-in's place.
+    /// The live build with EchoLoader 2: loader, `plugins-active/`, required mods, config.
     Mods,
     /// EchoXR in the game's folder and its copy of the game current.
     EchoXr,
-    /// nEVR's runtime in nEVR's root, where a root host loads it ([`super::nevr_root`]).
-    Runtime,
 }
 
 impl Part {
@@ -47,7 +46,6 @@ impl Part {
             Part::EchoRelayMods => "Couldn't set up the mods for EchoRelay",
             Part::Mods => "Couldn't prepare the mods",
             Part::EchoXr => "Couldn't set up EchoXR",
-            Part::Runtime => "Couldn't put nEVR's runtime in place",
         }
     }
 }
@@ -62,31 +60,22 @@ impl std::fmt::Display for Failed {
 static PREPARING: Mutex<()> = Mutex::new(());
 
 /// Makes `v`'s folder ready for a start with `state`'s choices. Downloads what isn't there
-/// yet (EchoLoader, EchoRelay's patch, required mods). Stops at the first part that fails;
-/// EchoXR's part is only tried where the start goes through it. nEVR's root holds one
-/// runtime for every version, so only the selected version's goes there ([`prepare_start`]
-/// for the one that starts now).
+/// yet (EchoLoader 2, EchoRelay's patch, required mods). Stops at the first part that fails;
+/// EchoXR's part is only tried where the start goes through it.
 pub fn prepare(state: &LauncherState, v: &InstalledVersion) -> Result<(), Failed> {
-    prepare_for(state, v, state.selected.as_deref() == Some(v.id.as_str()))
+    prepare_inner(state, v)
 }
 
-/// [`prepare`] for a start of `v` now: its runtime goes into nEVR's root, whichever version
-/// is selected.
+/// [`prepare`] for an immediate start of `v`.
 pub fn prepare_start(state: &LauncherState, v: &InstalledVersion) -> Result<(), Failed> {
-    prepare_for(state, v, true)
+    prepare_inner(state, v)
 }
 
-fn prepare_for(state: &LauncherState, v: &InstalledVersion, root: bool) -> Result<(), Failed> {
+fn prepare_inner(state: &LauncherState, v: &InstalledVersion) -> Result<(), Failed> {
     let _one = PREPARING.lock().unwrap_or_else(|e| e.into_inner());
     let fail = |step| move |error| Failed { step, error };
     let cancel = AtomicBool::new(false);
     let hands = v.publisher_lock.is_none() && state.profile.hands(state.echoxr_hands);
-    // nEVR 6.0 on: its runtime and mods in the launcher's folder, not the game folder's (once).
-    match super::home::move_here(v) {
-        Ok(Some(m)) => tracing::info!("{}: moved to {}", v.id, m.home.display()),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("{}: not moved to the new layout yet: {e:#}", v.id),
-    }
     if v.publisher_lock.is_some() {
         // An event build: on the classic lobbies server, as your account there.
         if !relay::in_place(v) {
@@ -97,37 +86,43 @@ fn prepare_for(state: &LauncherState, v: &InstalledVersion, root: bool) -> Resul
                 .map_err(fail(Part::ClassicLobby))?;
         }
     } else if let Some((server, account)) = mods::echorelay_for(state, v) {
-        // The live build on an EchoRelay server: EchoLoader in nEVR's place, and the mods
-        // that are on beside EchoRelay's patch.
-        relay::set_up_live(v, &cancel, &mut |_| {})
+        // The live build on an EchoRelay server: EchoLoader 2 + EchoRelay's patch + active mods.
+        relay::ensure_live_loader(v, true, &cancel, &mut |_| {})
             .and_then(|()| relay::write_live_config(v, &server, &account))
             .map_err(fail(Part::EchoRelay))?;
-        mods::before_echorelay_start(v, hands).map_err(fail(Part::EchoRelayMods))?;
+        mods::before_echorelay_start(v, hands, &state.holds).map_err(fail(Part::EchoRelayMods))?;
     } else {
+        // EVR-Runtime's base, once (after nEVR is purged above): from then on it updates
+        // itself from the game's UPDATES card.
+        // A failed download doesn't stop the start (the game plays without it, and a
+        // folder kept ready isn't tried again until it changes); the Mods page's Install
+        // says why.
+        if v.bin_dir().ends_with("win10") {
+            if let Err(e) = super::evr_runtime::ensure(
+                &v.bin_dir(),
+                state.evr_beta,
+                state.evr_version.as_deref(),
+                &cancel,
+                &mut |_| {},
+            ) {
+                tracing::warn!("{}: EVR-Runtime not installed: {e:#}", v.id);
+            }
+        }
+        // EVR-Runtime, once in place, is the game's only mod loader: EchoLoader 2 is
+        // retired (it loads nothing). Without EVR-Runtime, EchoLoader 2 loads the mods.
+        let runtime = super::evr_runtime::status(&v.bin_dir()).ready();
+        if !runtime {
+            relay::ensure_live_loader(v, false, &cancel, &mut |_| {}).map_err(fail(Part::Mods))?;
+        }
         mods::before_start(v, hands, &mods::Servers::of(state), &state.holds)
             .map_err(fail(Part::Mods))?;
-    }
-    // A root host's runtime into nEVR's root (nothing for EchoLoader or an older nEVR), and
-    // the config.yaml just written, where its runtime reads only the root's (#1255 on).
-    if root {
-        super::nevr_root::put_in_place_for(&v.bin_dir()).map_err(fail(Part::Runtime))?;
-        if let Some(old) = super::nevr::config_into_root(v).map_err(fail(Part::Mods))? {
-            tracing::info!(
-                "{}: your own config.yaml in nEVR's root (kept as {} by an older launcher) is back, with the launcher's plugins set in it",
-                v.id,
-                old.display()
-            );
-        }
-    }
-    // nEVR's log filter, from the Logs menu's choice (where nEVR is in place).
-    if mods::nevr_in(&v.bin_dir()) {
-        match super::nevr::apply_logging(&v.bin_dir(), &state.nevr_logging) {
-            Ok(super::nevr::LoggingStep::Own(own)) => {
-                tracing::info!("{}: {} is your own: left as it is", v.id, own.display())
+        if runtime {
+            relay::retire_live_loader(&v.bin_dir()).map_err(fail(Part::Mods))?;
+            if !v.bin_dir().join(mods::SLOT).is_file() && !cfg!(test) {
+                if let Err(e) = mods::ensure_stock_bugsplat(&v.bin_dir(), &cancel, &mut |_| {}) {
+                    tracing::warn!("{}: stock BugSplat64.dll not restored: {e:#}", v.id);
+                }
             }
-            Ok(super::nevr::LoggingStep::Done) => {}
-            // Only logs: a start isn't worth stopping for them.
-            Err(e) => tracing::warn!("{}: logging: {e:#}", v.id),
         }
     }
     echoxr(state, v).map_err(fail(Part::EchoXr))
@@ -162,8 +157,9 @@ pub fn fingerprint(state: &LauncherState, v: &InstalledVersion) -> u64 {
         &state.profile,
         &state.game_server,
         &state.pack_servers,
-        &state.nevr_logging,
         state.echoxr_hands,
+        state.evr_beta,
+        &state.evr_version,
         &state.relay_server,
         &state.relay_account,
     ))
@@ -205,13 +201,9 @@ pub fn fingerprint(state: &LauncherState, v: &InstalledVersion) -> u64 {
         }
     }
     stamp(&bin.join(mods::SLOT)).hash(&mut h);
-    stamp(&bin.join(super::nevr::RUNTIME)).hash(&mut h);
-    stamp(&super::nevr::root_copy(&bin)).hash(&mut h);
-    // The selected version's runtime in nEVR's root (another version's start replaces it).
-    if state.selected.as_deref() == Some(v.id.as_str()) {
-        let in_root = super::nevr_root::root().map(|r| r.join(super::nevr::RUNTIME));
-        in_root.and_then(|p| stamp(&p)).hash(&mut h);
-    }
+    stamp(&bin.join(super::evr_runtime::LOADER)).hash(&mut h);
+    stamp(&bin.join(relay::LOADER_CONFIG)).hash(&mut h);
+    stamp(&bin.join(relay::LOADER_LOCAL)).hash(&mut h);
     if let Ok(entries) = std::fs::read_dir(super::mods::plugins_in(&bin)) {
         let mut plugins: Vec<_> = entries
             .flatten()

@@ -16,7 +16,6 @@ pub mod linux;
 pub mod log;
 pub mod logs;
 pub mod manifest;
-pub mod nevr_release;
 pub mod paths;
 pub mod pc_update;
 pub mod platform;

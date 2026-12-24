@@ -3,7 +3,7 @@
 # plugin.json in docs/plugins/<id>/. Not part of the launcher's own build.
 [workspace]
 resolver = "2"
-members = ["sdk", "example", "event-lobbies", "controllers", "game-server", "server-host"]
+members = ["sdk", "example", "event-lobbies", "controllers", "game-server", "rust-server-host"]
 
 [workspace.package]
 edition = "2021"

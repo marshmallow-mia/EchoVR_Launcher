@@ -114,15 +114,13 @@ pub struct CatalogueVersion {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Requires {
-    /// The nEVR versions it runs on, a range (`>=4.1.0`).
-    pub nevr: Option<String>,
     /// Mods it needs on beside it.
     pub mods: Vec<Dependency>,
 }
 
 impl Requires {
     pub fn is_empty(&self) -> bool {
-        self.nevr.is_none() && self.mods.is_empty()
+        self.mods.is_empty()
     }
 }
 
@@ -277,7 +275,6 @@ mod tests {
         assert_eq!(m.choose(true).unwrap().entry.version, "1.3.0-beta.1");
         assert!(m.has_prereleases());
         let v = &m.choose(false).unwrap().entry;
-        assert_eq!(v.requires.nevr.as_deref(), Some(">=4.1.0"));
         assert_eq!(v.requires.mods[0].id, "base");
         assert_eq!(v.conflicts, vec!["other".to_string()]);
         assert!(m.choose(true).unwrap().entry.prerelease);

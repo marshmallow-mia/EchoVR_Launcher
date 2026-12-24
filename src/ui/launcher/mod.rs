@@ -16,7 +16,6 @@ mod now;
 mod panel;
 mod play;
 mod plugin_form;
-mod plugin_services;
 mod plugin_ui;
 mod plugins;
 mod servers;
@@ -84,11 +83,11 @@ pub const CREDITS: &[Credit] = &[
         credits: "",
     },
     Credit {
-        name: "nEVR runtime",
-        by: "EchoTools",
-        what: "The mod loader in Echo VR: plugins, Discord sign-in, friends and parties.",
-        licence: "Apache-2.0",
-        url: "https://github.com/EchoTools/nevr-runtime",
+        name: "EchoLoader 2",
+        by: "the Echo VR community",
+        what: "Loads Echo VR plugins cleanly before the game starts.",
+        licence: "",
+        url: "https://github.com/EchoTools/EchoLoader",
         credits: "",
     },
     Credit {
@@ -114,6 +113,10 @@ pub const CREDITS_NOTE: &str = "Echo VR is by Ready at Dawn and Meta, who have n
 
 pub const W: f32 = 1280.0;
 pub const H: f32 = 720.0;
+/// The question before an added folder that is the live build is checked and repaired.
+const EXISTING_KEY: &str = "existing-check";
+/// EVR-Runtime's gpu-guard.json disabled one or more maps: re-enable them?
+const GPU_GUARD_KEY: &str = "evr-gpu-guard";
 /// Width of the left navigation rail.
 const RAIL: f32 = dz(RAIL_W);
 /// The rail's width, and how much wider it gets unfolded (design pixels).
@@ -201,16 +204,12 @@ enum JobResult {
     },
     /// SteamVR through EchoXR is set up (Windows).
     EchoXrReady,
-    /// Linux: GE-Proton is there for the game servers (they need no Steam).
-    ServersLinuxReady,
     /// Windows: Echo VR is in Steam's library (its appid) or out of it.
     WindowsSteam(Option<u32>),
     /// An event build is set up for the classic lobbies (EchoLoader, EchoRelay's patch).
     EventBuildReady,
     /// The live build is set up for the EchoRelay server a plugin chose.
     LiveRelayReady,
-    /// Echo VR onto the Quest, or its update: how it ended.
-    Quest(crate::core::launcher::quest::Outcome),
     /// Mods were installed, added or removed: what to say.
     ModsChanged(String),
     /// EchoXR Hands is installed: it's on now (and EchoXR, which it needs, on Windows).
@@ -313,6 +312,8 @@ enum Msg {
     /// A version's mods, read (for the Mods page's read number `gen`).
     ModView(u64, String, crate::core::launcher::mods::ModView),
     ModCatalog(crate::core::launcher::mods::ModCatalog),
+    /// Published EVR-Runtime GitHub releases for the version selector dropdown.
+    EvrReleases(Result<Vec<crate::core::launcher::evr_runtime::Release>, String>),
     /// Every way back to the version before an update, read again.
     WaysBack(Vec<crate::core::launcher::goback::WayBack>),
 }
@@ -509,7 +510,6 @@ enum JobKind {
     Update,
     Verify,
     Revive,
-    QuestInstall,
     /// Installing, adding or removing a plugin.
     Mods,
     /// Taking what the launcher put on this PC off it again.
@@ -589,8 +589,6 @@ pub enum SnapVariant {
     InstallAskFound,
     /// ...not installed, nothing found (choose echovr.exe).
     InstallAskChoose,
-    /// ...for the Quest.
-    InstallAskQuest,
     /// An event build installed and selected, an account on the relay.
     EventSelected,
     /// The Install card of an event build.
@@ -625,8 +623,6 @@ pub enum SnapVariant {
     QuestFresh,
     /// The Quest side's Headsets list: USB, network, unauthorized and ADB-only finds.
     QuestHeadsets,
-    /// The Quest side with its channel picker (VERSION) open.
-    QuestChannelMenu,
     /// The Quest side, Echo VR running on the headset (seen through its API).
     QuestRunning,
     /// PLAY was clicked; the game isn't up yet.
@@ -655,12 +651,10 @@ pub enum SnapVariant {
     NoticeAction,
     /// A notice about something that went wrong (red, with a close).
     NoticeError,
-    /// Echo VR's update brings another nEVR: said like the Quest's, with Update.
-    NoticeNevr,
     /// Advanced settings: "Switch to Beta?" asked.
     DialogChannel,
     /// Play: Windows blocked the mod loader, allow it?
-    DialogNevrBlocked,
+    DialogLoaderBlocked,
     /// Servers: signed in, the live list (and you in a party queueing).
     ServersLive,
     /// Servers: your match history.
@@ -693,8 +687,6 @@ pub enum SnapVariant {
     ModsOptions,
     /// Mods: the loader's longest text (a plugin skipped).
     ModsLongText,
-    /// Mods: the Logs menu open, Detailed chosen.
-    ModsLogsMenu,
     /// The uwu easter egg on.
     Uwu,
     /// EchoVRCE isn't answering (502): signed in, the session kept.
@@ -732,18 +724,9 @@ pub enum SnapVariant {
     ManyPlugins,
     ManyPluginsOpen,
     ManyPluginsMenu,
-    /// The Server host plugin installed (its tab second): its servers, a console, the
-    /// Doctor, and a server's settings card.
-    ServerHost,
-    ServerHostConsole,
-    ServerHostDoctor,
-    ServerHostEdit,
-    ServerHostSettings,
-    /// Host-only mode with the Server host plugin: its tab, and Settings.
+    /// Host-only mode: Plugins and Settings.
     HostOnly,
     HostOnlySettings,
-    /// Host-only mode, a server started without Echo VR: the Install card, for servers.
-    HostOnlyInstall,
 }
 
 /// Snapshots: the game as the monitor would see it.
@@ -813,9 +796,11 @@ pub struct Dashboard {
     /// A start waits for the game that is closing (Virtual Desktop's answer): since when.
     play_when_closed: Option<std::time::Instant>,
     /// The version whose mod loader the "Windows blocked" question is about.
-    nevr_blocked: Option<String>,
+    loader_blocked: Option<String>,
     /// Copies elsewhere looked at this run, whether they are the live build.
     existing_checked: std::collections::HashSet<String>,
+    /// The added folder [`EXISTING_KEY`] asks about.
+    existing_asking: Option<String>,
     /// Versions whose content pack's game data was looked at, at that Mods generation.
     pack_checked: HashMap<String, u64>,
     /// Versions whose changed game data the player was told about this run.
@@ -824,6 +809,12 @@ pub struct Dashboard {
     pack_play_without: std::collections::HashSet<String>,
     /// The version the game-files question is about.
     pack_repair: Option<String>,
+    /// When `gpu-guard.json` was last checked for disabled maps.
+    gpu_guard_checked: Option<std::time::Instant>,
+    /// Game `bin/win10` folders whose `gpu-guard.json` should be cleared if the player picks Re-enable.
+    gpu_guard_pending: Vec<PathBuf>,
+    /// Last `gpu-guard.json` contents prompted per `bin/win10` folder so Close doesn't re-prompt.
+    gpu_guard_seen: HashMap<PathBuf, String>,
     /// PC or Quest, on the Play and the Install page alike.
     platform: Platform,
     quest_conn: QuestConn,
@@ -854,8 +845,6 @@ pub struct Dashboard {
     dev_statuses: std::collections::BTreeMap<String, crate::core::launcher::dev_code::Status>,
     /// The EchoVRCE session (its page).
     vrce: echovrce::Vrce,
-    /// The game's own EchoVRCE sign-in (nEVR).
-    game_sign_in: echovrce::GameSignIn,
     /// Keeps the versions' folders ready to play, however Echo VR is started.
     ready: keeper::Keeper,
     /// Linux: GE-Proton and EchoXR are in place (checked at start).
@@ -886,7 +875,6 @@ pub struct Dashboard {
     mods: mods::Mods,
     /// The launcher plugins: their tabs and the Plugins page.
     plugins: plugins::PluginsUi,
-    /// The Server host plugin's page: the game servers on this PC.
     /// Who opens spark:// links (Windows, Linux), once read.
     link_handler: Option<links::Handler>,
     /// When a link handed over by another launcher was last looked for.
@@ -900,8 +888,6 @@ pub struct Dashboard {
     quest_mdns: Vec<crate::core::launcher::quest_net::Mdns>,
     /// The network was looked at quietly once (no headset on USB).
     quest_scanned: bool,
-    /// The newer nEVR build for the Quest a notice told about.
-    quest_offer_told: Option<String>,
     /// Snapshots: adb's device table, the one in use first.
     snap_devices: Option<Vec<crate::core::adb::devices::Device>>,
     pending_remove: Option<String>,
@@ -1089,31 +1075,20 @@ impl Dashboard {
         self.refresh_catalog(ctx);
     }
 
-    /// Whether `page` is there: all of them, but in host-only mode only Install and Mods
-    /// (the servers run the Echo VR installed here, with the mods chosen there), the
-    /// plugins' tabs, Plugins and Settings.
+    /// Whether `page` is there: all of them, or in host-only mode only the plugins' tabs,
+    /// Plugins and Settings.
     fn page_there(&self, page: Page) -> bool {
-        !self.state.host_only
-            || matches!(
-                page,
-                Page::Install | Page::Mods | Page::Plugins | Page::Plugin(_) | Page::Settings
-            )
+        !self.state.host_only || matches!(page, Page::Plugins | Page::Plugin(_) | Page::Settings)
     }
 
-    /// Host-only mode: a page that isn't there gives way to the Server host's tab (the
-    /// Plugins page while that plugin isn't installed, or isn't read yet).
+    /// Host-only mode: a page that isn't there gives way to the first pinned plugin or Plugins.
     fn keep_to_host_pages(&mut self) {
-        if self.page_there(self.page) {
-            return;
+        if !self.page_there(self.page) {
+            self.page = plugins::pinned(self)
+                .first()
+                .map(|&i| Page::Plugin(i))
+                .unwrap_or(Page::Plugins);
         }
-        let id = crate::core::server_host::PLUGIN_ID;
-        self.page = match self.plugins.list.iter().position(|p| p.page.id == id) {
-            Some(i) => Page::Plugin(i as u8),
-            None => {
-                self.plugins.open_when_read = Some(id.to_string());
-                Page::Plugins
-            }
-        };
     }
 
     /// The game and Quest monitors run, except in host-only mode: started when it is
@@ -1357,8 +1332,8 @@ impl Dashboard {
             std::thread::sleep(std::time::Duration::from_secs(3));
             let lead = match loader_problem(&bin) {
                 None | Some((_, SlotState::Ok)) => return,
-                Some((file, SlotState::Missing)) => format!("{file}, part of Echo VR's mod loader (nEVR), was removed right after it was put in place."),
-                Some((file, SlotState::Blocked(e))) => format!("{file}, part of Echo VR's mod loader (nEVR), was blocked right after it was put in place ({e})."),
+                Some((file, SlotState::Missing)) => format!("{file}, Echo VR's mod loader (EchoLoader 2), was removed right after it was put in place."),
+                Some((file, SlotState::Blocked(e))) => format!("{file}, Echo VR's mod loader (EchoLoader 2), was blocked right after it was put in place ({e})."),
             };
             tx.send(Msg::SlotGone(id, lead));
         });
@@ -1905,18 +1880,6 @@ impl Dashboard {
             device: Some("Meta Quest 3 (2G0YC5ZF8R0123)".into()),
             installed: true,
             version_code: Some(60200999),
-            nevr: Some("6.2.0".into()),
-            offered: Some(("6.2.0".into(), 60200999)),
-            channels: vec![
-                (
-                    crate::core::nevr_release::NevrChannel::Stable,
-                    Some("6.2.0".into()),
-                ),
-                (
-                    crate::core::nevr_release::NevrChannel::Beta,
-                    Some("6.3.0".into()),
-                ),
-            ],
             wifi_ip: Some(std::net::Ipv4Addr::new(192, 168, 178, 45)),
             over_network: false,
             profiles: vec![
@@ -1960,14 +1923,9 @@ impl Dashboard {
             self,
             self.snap_variant == Some(SnapVariant::PluginControllers),
         );
-        plugin_ui::snap_server_host(self, self.snap_variant);
         self.state.host_only = matches!(
             self.snap_variant,
-            Some(
-                SnapVariant::HostOnly
-                    | SnapVariant::HostOnlySettings
-                    | SnapVariant::HostOnlyInstall
-            )
+            Some(SnapVariant::HostOnly | SnapVariant::HostOnlySettings)
         );
         self.state.rail_open = demo_state().rail_open;
         self.state.rail_order.clear();
@@ -2057,7 +2015,6 @@ impl Dashboard {
                         id: "pc-latest".into(),
                         name: "Echo VR (PC, latest)".into(),
                         hash: "ab".into(),
-                        nevr: Some(("6.16.5".into(), true)),
                     },
                     Finding::Plugin {
                         version_id: "pc-latest".into(),
@@ -2086,8 +2043,8 @@ impl Dashboard {
                         version: "pc-latest".into(),
                     },
                     name: "Game update (Echo VR)".into(),
-                    now: "nEVR 5.2.1".into(),
-                    before: "nEVR 4.1.0".into(),
+                    now: "2026-10-19".into(),
+                    before: "2026-10-12".into(),
                     at: Some("2026-10-19T08:00:00Z".into()),
                     server: false,
                     size: None,
@@ -2107,7 +2064,7 @@ impl Dashboard {
                         part: Part::Plugin {
                             id: "game-server".into(),
                         },
-                        name: "Server host".into(),
+                        name: "Game server".into(),
                         now: "0.3.0".into(),
                         before: "0.2.0".into(),
                         at: None,
@@ -2237,17 +2194,6 @@ impl Dashboard {
                 );
                 self.notify("Invited Mia");
             }
-            Some(SnapVariant::NoticeNevr) => {
-                use crate::core::updates::Finding;
-                let f = Finding::Game {
-                    id: "pc-latest".into(),
-                    name: "Echo VR (PC, latest)".into(),
-                    hash: "ab".into(),
-                    nevr: Some(("6.17.0".into(), true)),
-                };
-                self.updates.findings = vec![f.clone()];
-                self.notify_with(&f.text(), "Update", notices::Action::Update(vec![f]));
-            }
             Some(SnapVariant::NoticeError) => {
                 self.notify_error("Couldn't invite Mia: EchoVRCE didn't answer. Try again in a moment")
             }
@@ -2255,12 +2201,12 @@ impl Dashboard {
                 self.overlay = Some(setup::Overlay::Advanced);
                 settings::ask_channel(self, update_check::Channel::Beta);
             }
-            Some(SnapVariant::DialogNevrBlocked) => {
+            Some(SnapVariant::DialogLoaderBlocked) => {
                 let id = self.state.versions.first().map(|v| v.id.clone()).unwrap_or_default();
-                play::ask_nevr_blocked(
+                play::ask_loader_blocked(
                     self,
                     &id,
-                    "BugSplat64.dll, Echo VR's mod loader (nEVR), was removed right after it was put in place.",
+                    "BugSplat64.dll, Echo VR's mod loader (EchoLoader 2), was removed right after it was put in place.",
                 );
             }
             Some(SnapVariant::SettingsEchoXr) => {
@@ -2332,14 +2278,6 @@ impl Dashboard {
             }
             Some(SnapVariant::VrceSigning) => self.vrce.demo(false),
             Some(SnapVariant::VrceSigningHere) => self.vrce.demo_here(),
-            Some(SnapVariant::HostOnlyInstall) => {
-                self.state.versions.clear();
-                plugin_services::ask_for_game(self);
-            }
-            Some(SnapVariant::InstallAskQuest) => {
-                self.platform = Platform::Quest;
-                setup::ask_quest_install(self);
-            }
             Some(SnapVariant::EventSelected) => {
                 self.state.versions.push(InstalledVersion {
                     id: "pc-halloween-2018".into(),
@@ -2389,13 +2327,6 @@ impl Dashboard {
             ) => {}
             // Set above, for every page.
             Some(SnapVariant::Uwu) => {}
-            Some(SnapVariant::ModsLogsMenu) => {
-                self.state.nevr_logging = crate::core::launcher::nevr::Logging {
-                    level: crate::core::launcher::nevr::LogLevel::Detailed,
-                };
-                let id = crate::ui::widgets::menu_id("mods-logs");
-                ctx.data_mut(|d| d.insert_temp(id, true));
-            }
             Some(SnapVariant::ModsHands | SnapVariant::ModsSettings | SnapVariant::ModsSettingsAll) => {
                 self.state.echoxr_hands = true;
             }
@@ -2430,30 +2361,20 @@ impl Dashboard {
                     addr: std::net::SocketAddrV4::new(ip(90), 37199),
                 }];
             }
-            Some(SnapVariant::QuestChannelMenu) => {
-                self.platform = Platform::Quest;
-                let id = crate::ui::widgets::menu_id(play::QUEST_CHANNEL_MENU);
-                ctx.data_mut(|d| d.insert_temp(id, true));
-            }
             Some(SnapVariant::QuestFresh) => {
                 self.platform = Platform::Quest;
                 if let Some(i) = &mut self.quest_info {
-                    (i.installed, i.version_code, i.nevr) = (false, None, None);
+                    (i.installed, i.version_code) = (false, None);
                     // Another build in the second profile only.
                     i.profiles.iter_mut().for_each(|p| p.echo = !p.is_main());
                 }
             }
-            // Set up with the plugin list above.
+            // Set up with the plugin list demo above.
             Some(
                 SnapVariant::PluginGameServer
                 | SnapVariant::PluginGameServerAsk
                 | SnapVariant::PluginGameServerSet
                 | SnapVariant::PluginControllers
-                | SnapVariant::ServerHost
-                | SnapVariant::ServerHostConsole
-                | SnapVariant::ServerHostDoctor
-                | SnapVariant::ServerHostEdit
-                | SnapVariant::ServerHostSettings
                 | SnapVariant::HostOnly
                 | SnapVariant::HostOnlySettings
                 | SnapVariant::ManyPlugins
@@ -2764,18 +2685,10 @@ impl Dashboard {
                     if let (Some(l), Target::Installed(v)) = (loader, self.target()) {
                         self.launched = None;
                         let c = code.unwrap_or_default() as u32;
-                        play::ask_nevr_blocked(
+                        play::ask_loader_blocked(
                             self,
                             &v.id,
-                            &format!("Echo VR didn't start: {l} (code {c:#x}), as a rule BugSplat64.dll, its mod loader (nEVR)."),
-                        );
-                    } else if code == Some(crate::core::launcher::nevr::RUNTIME_REFUSED) && starting
-                    {
-                        self.launched = None;
-                        self.dialogs.error(
-                            "nEVR couldn't start",
-                            &crate::core::launcher::nevr::runtime_refused_message(),
-                            Default::default(),
+                            &format!("Echo VR didn't start: {l} (code {c:#x}), as a rule BugSplat64.dll, its mod loader (EchoLoader 2)."),
                         );
                     } else if let Some(why) = why {
                         self.launched = None;
@@ -2855,20 +2768,6 @@ impl Dashboard {
                                 if self.state.quest_adb_network && !self.quest_net_tried {
                                     self.enable_quest_network(ctx, ip);
                                 }
-                            }
-                            // A newer nEVR build for it: said once a run, and taken back
-                            // once there is none (installed, or another channel picked).
-                            match i.update_offered() {
-                                Some(v) if self.quest_offer_told.as_deref() != Some(v) => {
-                                    self.quest_offer_told = Some(v.to_string());
-                                    self.notify_with(
-                                        &format!("nEVR {v} is out for your Quest"),
-                                        "Update",
-                                        notices::Action::UpdateQuest,
-                                    );
-                                }
-                                Some(_) => {}
-                                None => self.notices.withdraw(&notices::Action::UpdateQuest),
                             }
                             self.quest_info = Some(i)
                         }
@@ -3039,15 +2938,39 @@ impl Dashboard {
                         }
                     }
                 }
-                Msg::SlotGone(id, lead) => play::ask_nevr_blocked(self, &id, &lead),
+                Msg::SlotGone(id, lead) => play::ask_loader_blocked(self, &id, &lead),
                 Msg::PackDataChanged(id, pack) => {
                     if self.pack_asked.insert(id.clone()) {
                         play::ask_pack_repair(self, &id, &pack, false);
                     }
                 }
+                // Never repaired unasked: a folder added as it is may hold the player's own
+                // changes to game files (mods that patch scripts or data), which a repair
+                // puts back to stock.
                 Msg::ExistingIsLive(id) => {
+                    // Linked to the live build without a question, and never repaired on
+                    // its own: a found copy is often modded on purpose (REPAIR is there).
                     if let Some(e) = self.live_entry() {
                         versions::check_existing(self, ctx, e, &id);
+                    }
+                    if false {
+                        let root = self
+                            .state
+                            .versions
+                            .iter()
+                            .find(|v| v.id == id)
+                            .map(|v| v.root.clone())
+                            .unwrap_or_default();
+                        self.existing_asking = Some(id);
+                        self.dialogs.options(
+                            EXISTING_KEY,
+                            "Check this install's game files?",
+                            &format!(
+                                "{root} is the live build. The launcher can check its game files and put back any that differ from the build, then give it the community update.\n\nFiles you changed on purpose (mods that patch scripts or game data) go back to stock. Leave it as it is to keep them."
+                            ),
+                            crate::ui::dialogs::Icon::Warning,
+                            &["Check and repair", "Leave it as it is"],
+                        );
                     }
                 }
                 Msg::LogsUploaded(r, reported) => {
@@ -3106,6 +3029,7 @@ impl Dashboard {
                 Msg::Updates(check) => self.updates_done(ctx, check),
                 Msg::ModView(gen, id, view) => self.mods.read_done(gen, id, view),
                 Msg::ModCatalog(c) => self.mods.catalog_done(c),
+                Msg::EvrReleases(r) => self.mods.evr_releases_done(r),
                 Msg::WaysBack(ways) => goback::read(self, ways),
                 Msg::Revive(dir) => self.revive.done((), dir),
                 Msg::UnlistedChecked(id, found) => mods::unlisted_checked(self, &id, found),
@@ -3124,6 +3048,13 @@ impl Dashboard {
                         self.feed.images_pending.remove(&name);
                         self.feed.textures.insert(name, tex);
                     }
+                }
+            }
+        }
+        if let Some(a) = self.dialogs.take(EXISTING_KEY) {
+            if let (Some(id), true) = (self.existing_asking.take(), a.is_yes()) {
+                if let Some(e) = self.live_entry() {
+                    versions::check_existing(self, ctx, e, &id);
                 }
             }
         }
@@ -3146,8 +3077,6 @@ impl Dashboard {
             self.ready.pause();
         }
         if playing {
-            self.game_sign_in
-                .tick(ctx, session.clone(), &self.state.versions, self.demo);
             self.keep_ready(ctx);
             let shown = match self.page {
                 Page::Servers => servers::Shown::Servers,
@@ -3180,10 +3109,8 @@ impl Dashboard {
         self.check_catalogs(ctx);
         // Read the headset's version once it is connected.
         let ready = self.quest_conn.status == Some(Status::Ready);
-        // Probing while a Quest job runs would trip over its adb restarts.
-        let quest_job = self.jobs.contains_key(setup::QUEST_JOB);
         if self.upload_quest == settings::QuestLogsFirst::Wanted {
-            if self.quest_busy || quest_job {
+            if self.quest_busy {
                 // Not now: the upload goes on without them.
                 self.upload_quest = settings::QuestLogsFirst::Saved;
                 settings::ask_upload(self);
@@ -3197,7 +3124,7 @@ impl Dashboard {
                 });
             }
         }
-        if ready && self.quest_info.is_none() && !self.quest_busy && !quest_job {
+        if ready && self.quest_info.is_none() && !self.quest_busy {
             self.quest_busy = true;
             self.worker.spawn(ctx, |tx| {
                 let r = crate::core::launcher::quest::info()
@@ -3265,10 +3192,6 @@ impl Dashboard {
                     .or_else(|| self.state.versions.first().map(|v| v.id.clone()));
                 self.save();
             }
-        }
-        if id == setup::QUEST_JOB {
-            // Read the headset again once the job is over.
-            self.quest_info = None;
         }
         if id == setup::LIBRARY_JOB {
             if let (Some(want), JobResult::Failed(_)) = (self.library_wanted.take(), &r) {
@@ -3344,6 +3267,8 @@ impl Dashboard {
                 }
             }
             JobResult::Reinstalled(mut r) => {
+                self.gpu_guard_seen.remove(&r.version.bin_dir());
+                self.gpu_guard_checked = None;
                 let name = r.version.name.clone();
                 // A content pack waiting for the game's files is looked at again.
                 self.mods.changed();
@@ -3510,9 +3435,6 @@ impl Dashboard {
                     self.notify("Echo VR is ready on Linux: PLAY starts it through Steam");
                 }
             }
-            JobResult::ServersLinuxReady => {
-                self.notify("GE-Proton is set up: the servers can start");
-            }
             JobResult::WindowsSteam(appid) => {
                 self.state.windows_appid = appid;
                 self.save();
@@ -3530,17 +3452,6 @@ impl Dashboard {
             }
             JobResult::LibraryEntry(false) => {
                 self.notify("Echo VR is out of SteamVR's library (restart SteamVR to see it)")
-            }
-            JobResult::Quest(o) => {
-                use crate::core::launcher::quest::Outcome;
-                match o {
-                    Outcome::Installed(v) => {
-                        self.notify(&format!("nEVR {v} is on your Quest. Have fun!"))
-                    }
-                    Outcome::UpToDate(v) => {
-                        self.notify(&format!("Your Quest has nEVR {v}, the latest"))
-                    }
-                }
             }
             JobResult::Failed(None) => {
                 if let Some(t) = title {
@@ -3636,6 +3547,81 @@ impl Dashboard {
             .find(|j| clash(&j.res, res))
     }
 
+    /// Checks installed live PC versions for EVR-Runtime's `gpu-guard.json` disabling maps,
+    /// prompting once per distinct file contents to re-enable them.
+    fn check_gpu_guard(&mut self) {
+        if self.demo || self.state.host_only {
+            return;
+        }
+        let due = self
+            .gpu_guard_checked
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(3));
+        if !due {
+            return;
+        }
+        self.gpu_guard_checked = Some(std::time::Instant::now());
+        let mut active: Vec<(PathBuf, String)> = Vec::new();
+        for v in &self.state.versions {
+            if v.publisher_lock.is_some() || !v.bin_dir().ends_with("win10") {
+                continue;
+            }
+            let bin = v.bin_dir();
+            if let Some(text) = crate::core::launcher::evr_runtime::disabled_maps_text(&bin) {
+                active.push((bin, text));
+            } else {
+                self.gpu_guard_seen.remove(&bin);
+            }
+        }
+        if active.is_empty() || self.dialogs.is_open() {
+            return;
+        }
+        let has_unseen = active
+            .iter()
+            .any(|(bin, text)| self.gpu_guard_seen.get(bin) != Some(text));
+        if !has_unseen {
+            return;
+        }
+        self.gpu_guard_pending.clear();
+        for (bin, text) in active {
+            self.gpu_guard_seen.insert(bin.clone(), text);
+            self.gpu_guard_pending.push(bin);
+        }
+        self.dialogs.options(
+            GPU_GUARD_KEY,
+            "Disabled maps",
+            "One or more maps were disabled to prevent crashing. Do you want to re-enable them now?\nYou can also re-enable maps by clicking Repair in the install tab.",
+            crate::ui::dialogs::Icon::Warning,
+            &["Re-enable", "Close"],
+        );
+    }
+
+    fn gpu_guard_answers(&mut self) {
+        let Some(answer) = self.dialogs.take(GPU_GUARD_KEY) else {
+            return;
+        };
+        let bins = std::mem::take(&mut self.gpu_guard_pending);
+        if !answer.is_yes() {
+            return;
+        }
+        let mut err = None;
+        for bin in bins {
+            match crate::core::launcher::evr_runtime::clear_gpu_guard(&bin) {
+                Ok(()) => {
+                    self.gpu_guard_seen.remove(&bin);
+                }
+                Err(e) => err = Some(e),
+            }
+        }
+        match err {
+            Some(e) => self.dialogs.error(
+                "Couldn't re-enable maps",
+                &format!("{e:#}"),
+                Default::default(),
+            ),
+            None => self.notify("Disabled maps have been re-enabled"),
+        }
+    }
+
     /// Why an action on `res` can't be done now: the job it waits for.
     pub(super) fn busy_with(&self, res: &[Res]) -> Option<String> {
         self.blocker(res).map(busy_tip)
@@ -3674,6 +3660,7 @@ impl Dashboard {
             }
             (false, Some(since)) => {
                 self.game_since = None;
+                self.gpu_guard_checked = None;
                 let stopped = std::mem::take(&mut self.game_stopped);
                 if let Some(v) = counted_run(self.game_version.take(), stopped)
                     .and_then(|id| self.state.version(&id).cloned())
@@ -3683,6 +3670,7 @@ impl Dashboard {
             }
             _ => {}
         }
+        self.check_gpu_guard();
 
         self.background(kit, &ctx);
 
@@ -3697,6 +3685,7 @@ impl Dashboard {
         goback::answers(self, &ctx);
         alerts::answers(self);
         play::answers(self, &ctx);
+        self.gpu_guard_answers();
         // The page right of the unfolded rail: laid out that much narrower (as for a
         // narrower window), at the same height.
         let shift = self.rail_extra(&ctx);
@@ -4012,7 +4001,7 @@ impl Dashboard {
                 true,
             ),
         ];
-        // Host-only mode: Install, Mods, the plugins' tabs, Plugins and Settings alone.
+        // Host-only mode: the plugins' tabs, Plugins and Settings alone.
         items.retain(|r| self.page_there(r.page));
         for (k, &i) in pinned.iter().enumerate() {
             let cy = tab_y(k);
@@ -4207,10 +4196,14 @@ impl Dashboard {
             ctx.data_mut(|d| d.insert_temp(key, true));
         }
         // The dividers, as wide as the rail; unfolded, the group's name in the middle.
-        // Host-only mode has the one above the plugins' tabs.
-        let dividers = &lay.dividers[usize::from(host_only)..];
+        // Host-only mode has no groups above the plugins' tabs.
+        let dividers = if host_only {
+            &[][..]
+        } else {
+            &lay.dividers[..]
+        };
         let names_of = if host_only {
-            &["Plugins"][..]
+            &[][..]
         } else {
             &["Community", "Plugins"][..]
         };
@@ -4907,7 +4900,6 @@ impl Dashboard {
             Action::Play(id) => play::play_version(self, ctx, &id),
             Action::RestartGame => play::restart(self),
             Action::FixSteamEntry => setup::windows_steam(self, ctx, true),
-            Action::UpdateQuest => setup::quest_install(self, ctx, false),
             Action::SteamVrLibrary => setup::steamvr_library(self, ctx, true),
             Action::OpenUrl(url) => crate::core::platform::open_url(&url),
             Action::JoinInvite(id) => servers::join_invite(self, ctx, &id),
@@ -5060,18 +5052,18 @@ const RAIL_PITCH: f32 = 56.0;
 
 /// The rail's icons for `tabs` plugin tabs in a window `dy` design pixels taller than the
 /// design. The design's spacing while they fit; with more, Play moves up first (from
-/// 232.5 to 150), then the gaps shrink (the game's pages from 72 apart down to 60), and
+/// 190 to 150), then the gaps shrink (the game's pages from 68 apart down to 56), and
 /// then the plugin tabs scroll.
 fn rail_layout(tabs: usize, dy: f32, host_only: bool) -> RailLayout {
     /// Play at the highest; as designed it is `DROP` lower.
     const PLAY: f32 = 150.0;
-    const DROP: f32 = 82.5;
+    const DROP: f32 = 40.0;
     /// From the Plugins page to Settings, at least.
     const ABOVE_SETTINGS: f32 = 72.0;
     // The gaps that give: Play→Install→Mods→Servers, Servers→divider→EchoVRCE,
     // Friends→divider→first plugin tab. As designed, and at the tightest.
-    const NATURAL: [f32; 7] = [72.0, 72.0, 72.0, 50.0, 44.0, 44.0, 44.0];
-    const TIGHT: [f32; 7] = [60.0, 60.0, 60.0, 40.0, 36.0, 36.0, 36.0];
+    const NATURAL: [f32; 7] = [68.0, 68.0, 68.0, 44.0, 40.0, 40.0, 40.0];
+    const TIGHT: [f32; 7] = [56.0, 56.0, 56.0, 36.0, 34.0, 34.0, 34.0];
     let settings = 1035.0 + dy.max(0.0);
     let natural: f32 = NATURAL.iter().sum();
     let tight: f32 = TIGHT.iter().sum();
@@ -5091,17 +5083,12 @@ fn rail_layout(tabs: usize, dy: f32, host_only: bool) -> RailLayout {
     let first_divider = y + gap(3);
     let community = [first_divider + gap(4), first_divider + gap(4) + RAIL_PITCH];
     let second_divider = community[1] + gap(5);
-    // Host-only mode has Install and Mods above the plugins' tabs: Install stands where
-    // Play does, Mods under it, then a divider and the tabs.
-    let (first_divider, second_divider) = if host_only {
-        game[1] = PLAY;
-        game[2] = PLAY + NATURAL[1];
-        let divider = game[2] + NATURAL[3];
-        (divider, divider)
+    // Host-only mode starts straight with the plugins' tabs where Play stands.
+    let first = if host_only {
+        PLAY
     } else {
-        (first_divider, second_divider)
+        second_divider + gap(6)
     };
-    let first = second_divider + if host_only { NATURAL[6] } else { gap(6) };
     // All of them, or as many as fit, scrolling.
     let hub = (first + tabs as f32 * RAIL_PITCH).min(settings - ABOVE_SETTINGS);
     let half = RAIL_PITCH / 2.0;
@@ -5194,12 +5181,8 @@ mod tests {
     #[test]
     fn host_only_rail_starts_with_the_plugin_tabs() {
         let l = super::rail_layout(2, 0.0, true);
-        // Install where Play stands, Mods under it, a divider, then the tabs.
-        assert_eq!(l.game[1], 150.0);
-        assert_eq!(l.game[2], 222.0);
-        assert_eq!(l.dividers[1], 272.0);
-        assert_eq!(l.first, 316.0);
-        assert_eq!(l.hub, 316.0 + 2.0 * super::RAIL_PITCH);
+        assert_eq!(l.first, 150.0);
+        assert_eq!(l.hub, 150.0 + 2.0 * super::RAIL_PITCH);
         assert_eq!(l.scroll_max, 0.0);
         assert!(l.hub < l.settings);
         // More tabs than fit scroll, as ever.
@@ -5210,22 +5193,22 @@ mod tests {
     fn rail_layout_fits_the_tabs() {
         use super::{rail_layout, RAIL_PITCH};
         let base = rail_layout(0, 0.0, false);
-        assert_eq!(base.game, [232.5, 304.5, 376.5, 448.5]);
-        assert_eq!(base.dividers, [498.5, 642.5]);
-        assert_eq!(base.community, [542.5, 598.5]);
-        assert_eq!(base.first, 686.5);
+        assert_eq!(base.game, [190.0, 258.0, 326.0, 394.0]);
+        assert_eq!(base.dividers, [438.0, 574.0]);
+        assert_eq!(base.community, [478.0, 534.0]);
+        assert_eq!(base.first, 614.0);
         assert_eq!(
-            rail_layout(4, 0.0, false).game,
+            rail_layout(5, 0.0, false).game,
             base.game,
-            "four tabs fit as designed"
+            "five tabs fit as designed"
         );
         for dy in [0.0, 60.0, 200.0, 600.0] {
             for tabs in 0..=20 {
                 let l = rail_layout(tabs, dy, false);
                 for w in l.game.windows(2) {
-                    assert!(w[1] - w[0] >= 60.0 - 1e-3, "{tabs} tabs, dy {dy}: {l:?}");
+                    assert!(w[1] - w[0] >= 56.0 - 1e-3, "{tabs} tabs, dy {dy}: {l:?}");
                 }
-                assert!(l.dividers[0] >= l.game[3] + 40.0 - 1e-3 && l.dividers[0] < l.community[0]);
+                assert!(l.dividers[0] >= l.game[3] + 36.0 - 1e-3 && l.dividers[0] < l.community[0]);
                 assert!(l.community[1] - l.community[0] >= RAIL_PITCH - 1e-3);
                 assert!(l.dividers[1] > l.community[1] && l.dividers[1] < l.first);
                 assert!(l.settings - l.hub >= 72.0 - 1e-3, "{tabs} tabs, dy {dy}");
@@ -5240,21 +5223,17 @@ mod tests {
                 assert!((l.hub - l.area.1 - RAIL_PITCH / 2.0).abs() < 1e-3);
             }
         }
-        // With more, Play moves up first, the gaps as designed.
-        let six = rail_layout(6, 0.0, false);
-        assert!(six.game[0] < base.game[0] && six.game[0] > 150.0, "{six:?}");
-        assert!((six.game[1] - six.game[0] - 72.0).abs() < 1e-3);
-        // Then the gaps shrink: seven tabs at the top, then they scroll.
-        assert_eq!(rail_layout(7, 0.0, false).game[0], 150.0);
-        assert_eq!(rail_layout(7, 0.0, false).scroll_max, 0.0);
-        assert!(rail_layout(8, 0.0, false).scroll_max > 0.0);
+        // With more, Play moves up first, then the gaps shrink: eight tabs at the top, then they scroll.
+        assert_eq!(rail_layout(8, 0.0, false).game[0], 150.0);
+        assert_eq!(rail_layout(8, 0.0, false).scroll_max, 0.0);
+        assert!(rail_layout(9, 0.0, false).scroll_max > 0.0);
         assert_eq!(
-            rail_layout(8, 300.0, false).scroll_max,
+            rail_layout(9, 300.0, false).scroll_max,
             0.0,
             "a taller window fits them"
         );
         assert_eq!(
-            rail_layout(4, 300.0, false).game,
+            rail_layout(5, 300.0, false).game,
             base.game,
             "Play no lower when taller"
         );

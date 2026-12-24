@@ -141,10 +141,7 @@ pub(super) fn job_view(d: &Dashboard, id: &str) -> Option<JobView> {
 impl JobView {
     /// An install (on this PC or the Quest), as opposed to work on something installed.
     pub fn installs(&self) -> bool {
-        matches!(
-            self.kind,
-            JobKind::Install | JobKind::Reinstall | JobKind::QuestInstall
-        )
+        matches!(self.kind, JobKind::Install | JobKind::Reinstall)
     }
 
     /// The job's progress line, "…" instead of "...".

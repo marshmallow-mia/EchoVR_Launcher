@@ -153,7 +153,23 @@ fn finish(
         }
     }
     relay_patch(&version, cancel, on)?;
-    let update_failed = update_after(entry, &version, cancel, on)?;
+    let mut update_failed = update_after(entry, &version, cancel, on)?;
+    // The live build gets EVR-Runtime's base now (PLAY tries again when this couldn't).
+    if version.publisher_lock.is_none() && version.bin_dir().ends_with("win10") && !cfg!(test) {
+        // The channel and pinned version stay as configured (PLAY sets them from state).
+        let state = super::store::LauncherState::load();
+        let beta = super::evr_runtime::status(&version.bin_dir()).beta || state.evr_beta;
+        if let Err(e) = super::evr_runtime::ensure(
+            &version.bin_dir(),
+            beta,
+            state.evr_version.as_deref(),
+            cancel,
+            on,
+        ) {
+            tracing::warn!("{}: EVR-Runtime not installed: {e:#}", version.id);
+            update_failed.get_or_insert_with(|| format!("EVR-Runtime: {e:#}"));
+        }
+    }
     Ok(Installed {
         version,
         update_failed,
@@ -217,6 +233,9 @@ pub fn reinstall(
     on: &mut dyn FnMut(Step),
     consent: &mut dyn FnMut() -> bool,
 ) -> Result<Reinstalled> {
+    if let Err(e) = super::evr_runtime::clear_gpu_guard(&v.bin_dir()) {
+        tracing::warn!("{}: couldn't clear gpu-guard.json: {e:#}", v.id);
+    }
     let Some(url) = &entry.files_manifest else {
         bail!(
             "The server has no checksums for {}, so it can't be checked. Remove it and install it again instead.",
@@ -274,10 +293,20 @@ fn update_after(
         return Ok(None);
     };
     let m = pc_update::manifest_for(m);
+    // Single-pass nEVR removal before updating and restoring stock BugSplat64.dll.
+    super::mods::purge_nevr_once(v);
     on(Step::Status("Applying update...".into()));
     match pc_update::apply(&m, &v.bin_dir(), cancel, &mut |s| on(Step::Status(s))) {
         Ok(()) => {
-            settle(v);
+            if v.publisher_lock.is_none() && v.bin_dir().ends_with("win10") && !cfg!(test) {
+                if let Err(e) = super::mods::ensure_stock_bugsplat(&v.bin_dir(), cancel, on) {
+                    if crate::core::http::is_cancelled(&e) {
+                        return Err(e);
+                    }
+                    tracing::warn!("{}: stock BugSplat64.dll download failed: {e:#}", entry.id);
+                    return Ok(Some(format!("{e:#}")));
+                }
+            }
             Ok(None)
         }
         Err(e) if crate::core::http::is_cancelled(&e) => Err(e),
@@ -326,14 +355,15 @@ impl Checksums {
         if let Some(update) = manifest_url(v) {
             let (update, _) = pc_update::fetch_manifest(&update)
                 .with_context(|| "Couldn't read the update's checksums from the server")?;
-            // What the update replaces, and what it takes out (the build's own
-            // dbgcore.dll, which nEVR won't start beside): neither is the build's file.
+            // What the update replaces, and what it takes out: neither is the build's file.
             skip.extend(
                 update
                     .adds()
                     .chain(update.dels())
                     .map(|e| format!("{bin}/{}", e.path).to_ascii_lowercase()),
             );
+            // EchoLoader 2 occupies the crash reporter slot (`BugSplat64.dll`).
+            skip.insert(format!("{bin}/{}", super::mods::SLOT).to_ascii_lowercase());
         }
         // An event build's loader replaces its crash reporter (and, on the 2017 builds,
         // the game's dbghelp.dll goes back where EchoRelay's installer put its patch).
@@ -537,28 +567,21 @@ pub fn update(v: &InstalledVersion, cancel: &AtomicBool, on: &mut dyn FnMut(Step
     ensure_present(v)?;
     let url = manifest_url(v).ok_or_else(|| no_updates(v))?;
     let previous = previous_update_dir(v);
+    // Single-pass nEVR removal before updating and downloading stock BugSplat64.dll.
+    super::mods::purge_nevr_once(v);
     pc_update::apply_keeping(&url, &v.bin_dir(), Some(&previous), cancel, &mut |s| {
         on(Step::Status(s))
     })?;
-    settle(v);
-    Ok(())
-}
-
-/// After an update of `v`: its nEVR and mods to the launcher's folder when its nEVR needs
-/// that (6.0 on, [`super::home`]; the update's Undo is archived then). A move that failed is
-/// done before the next start.
-fn settle(v: &InstalledVersion) {
-    match super::home::move_here(v) {
-        Ok(Some(m)) => tracing::info!("{}: moved to {} after the update", v.id, m.home.display()),
-        Ok(None) => {}
-        Err(e) => tracing::warn!("{}: not moved to the new layout yet: {e:#}", v.id),
+    if v.publisher_lock.is_none() && v.bin_dir().ends_with("win10") && !cfg!(test) {
+        super::mods::ensure_stock_bugsplat(&v.bin_dir(), cancel, on)?;
     }
+    Ok(())
 }
 
 /// Where `v`'s last update kept the files it replaced (`previous-update/`, with the launcher's
 /// notes on `v`).
 fn previous_update_dir(v: &InstalledVersion) -> PathBuf {
-    super::nevr::notes_dir(v).join("previous-update")
+    super::mods::notes_dir(v).join("previous-update")
 }
 
 /// What `v`'s last update kept for going back, if anything.
@@ -597,13 +620,10 @@ pub fn server_back(v: &InstalledVersion, h: &History) -> Result<Option<ServerBac
         .map(|s| history::manifest_of(&url, s, &history::text))
         .collect::<Result<Vec<_>>>()?;
     let bin = v.bin_dir();
-    let home = super::home::of(v);
     let mut read = std::collections::HashMap::new();
     let mut disk = |path: &str| -> Option<String> {
         read.entry(path.to_lowercase())
-            .or_insert_with(|| {
-                download::sha256_file(&super::home::at(&bin, home.as_deref(), path)).ok()
-            })
+            .or_insert_with(|| download::sha256_file(&bin.join(path)).ok())
             .clone()
     };
     let effects: Vec<_> = built.iter().map(|(m, _)| history::effect(m)).collect();
@@ -621,14 +641,7 @@ pub fn server_back(v: &InstalledVersion, h: &History) -> Result<Option<ServerBac
         return Ok(None);
     };
     let (m_back, text) = built[back].clone();
-    if !back_allowed(home.is_some(), &m_back) {
-        return Ok(None);
-    }
-    // One taking nEVR from its releases: its title names the nEVR older launchers get.
-    let label = |i: usize| match built[i].0.nevr_release(crate::core::nevr_release::PLATFORM) {
-        Some(_) => history::label_by_time(&states[i]),
-        None => history::label(&states[i]),
-    };
+    let label = |i: usize| history::label_by_time(&states[i]);
     Ok(Some(ServerBack {
         now: label(now),
         before: label(back),
@@ -637,16 +650,6 @@ pub fn server_back(v: &InstalledVersion, h: &History) -> Result<Option<ServerBac
         manifest: history::going_back(&built[now].0, m_back),
         text,
     }))
-}
-
-/// Pure: whether the history's way back to `back` may be taken. nEVR 6's layout
-/// (`new_layout`) is one way: only to an update that takes nEVR from its releases too, not
-/// to one that would put an older nEVR's host over it.
-fn back_allowed(new_layout: bool, back: &Manifest) -> bool {
-    !new_layout
-        || back
-            .nevr_release(crate::core::nevr_release::PLATFORM)
-            .is_some()
 }
 
 /// Puts back what `v`'s last update replaced, or (no copy kept) the version before from
@@ -722,23 +725,18 @@ fn verify_update(
     on: &mut dyn FnMut(Step),
 ) -> Result<Vec<String>> {
     let (m, _) = pc_update::fetch_manifest(&manifest_url(v).ok_or_else(|| no_updates(v))?)?;
-    // nEVR's files as its release has them, where the update takes nEVR from there.
-    let (m, _) = pc_update::with_nevr_release(&m, cancel)?;
     let bin = v.bin_dir();
-    let home = super::home::of(v);
-    let adds: Vec<_> = m.adds().collect();
+    let adds: Vec<_> = m
+        .adds()
+        .filter(|e| !pc_update::is_nevr_manifest_path(&e.path))
+        .collect();
     let mut bad = Vec::new();
     for (i, e) in adds.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::core::http::Cancelled.into());
         }
         on(Step::Percent(100.0 * i as f64 / adds.len().max(1) as f64));
-        // nEVR's runtime is where its host loads it from (a root host's: the folder's copy for the root).
-        let f = if e.path.eq_ignore_ascii_case(super::nevr::RUNTIME) {
-            super::nevr::runtime_path(&bin)
-        } else {
-            super::home::at(&bin, home.as_deref(), &e.path)
-        };
+        let f = bin.join(&e.path);
         if !f.is_file() || !download::sha256_matches(&f, e.sha256.as_deref().unwrap_or_default()) {
             bad.push(e.path.clone());
         }
@@ -781,22 +779,6 @@ fn ensure_present(v: &InstalledVersion) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn no_way_back_from_nevr_6_to_an_older_host() {
-        let url = "https://release.echovr.de/updates-nevr/update.manifest";
-        let sha = "a".repeat(64);
-        let old = Manifest::parse(&format!("add BugSplat64.dll {sha}\n"), url).unwrap();
-        let releases = Manifest::parse(
-            &format!("# nEVR windows: beta\n# nEVR linux: beta\nadd BugSplat64.dll {sha}\n"),
-            url,
-        )
-        .unwrap();
-        assert!(!back_allowed(true, &old));
-        assert!(back_allowed(true, &releases));
-        // Before the move, the history's way back is as it was.
-        assert!(back_allowed(false, &old));
-    }
 
     #[test]
     fn another_build_is_mostly_bad() {

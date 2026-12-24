@@ -12,8 +12,8 @@
 use std::time::{Duration, Instant};
 
 use crate::core::launcher::alerts;
+use crate::core::launcher::ready;
 use crate::core::launcher::store::LauncherState;
-use crate::core::launcher::{game_sign_in, ready};
 use crate::core::{tray, updates};
 
 const TITLE: &str = "Echo VR Launcher";
@@ -78,7 +78,6 @@ fn checker(status: impl Fn(String) + Send + 'static) {
                 // Echo VR started from anywhere meanwhile: signed in, its folder ready. Not
                 // in host-only mode, as in the window: nobody plays on this PC.
                 if !state.host_only {
-                    game_sign_in::renew_stored(&state.versions);
                     keeper.keep(&state);
                 }
                 last = Some(Instant::now());

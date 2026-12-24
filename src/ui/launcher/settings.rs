@@ -42,7 +42,6 @@ pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
     let (half, dy) = (kit.dx() / 2.0, kit.dy());
     if d.state.host_only {
         // Nobody plays on this PC: how you play and the launch options don't apply.
-        // Storage stays (the servers' Echo VR is in the library), where Game starts.
         let top = Dr::new(LOWER[0].x, GAME.y, LOWER[0].w, LOWER[0].h);
         storage(d, kit, top.wider(half).taller(dy));
         panel::at_right(kit, |k| launcher(d, k, ctx));
@@ -333,7 +332,7 @@ fn launch_options(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context, r: Dr) 
         }
     };
     let flat = d.state.profile.runtime == Runtime::Flat;
-    // No Windowed option: Flat always starts in a window (nEVR's -windowed is "no headset";
+    // No Windowed option: Flat always starts in a window (-windowed is "no headset";
     // -noovr alone still starts Meta's runtime), and in VR it would start the game flat.
     let (note, tip) = say(
         "Flat only: join matches as a spectator, for streams and casting.",
@@ -861,32 +860,6 @@ fn update_options(d: &mut Dashboard, kit: &mut Kit, x: f32, y: f32, w: f32) -> f
                 .error("Couldn't change it", &format!("{e:#}"), Default::default()),
         }
     }
-    y += h + dz(6.0);
-    // nEVR's channel Echo VR updates to on this PC (the Quest has its own, on Play): stable
-    // unless ticked. A switch is an update of Echo VR's, offered like any other.
-    use crate::core::nevr_release::NevrChannel;
-    let mut beta = d.state.nevr_channel == NevrChannel::Beta;
-    let (flipped, h) = tip_option(
-        kit,
-        "nevr-beta",
-        &mut beta,
-        "nEVR beta",
-        "Echo VR updates to nEVR's newest builds before they reach stable. They can have bugs.",
-        x,
-        y,
-        w,
-        true,
-        "",
-    );
-    if flipped {
-        d.state.nevr_channel = if beta {
-            NevrChannel::Beta
-        } else {
-            NevrChannel::Stable
-        };
-        d.save();
-        d.updates.check_soon();
-    }
     y += h + dz(12.0);
     // A test channel for the PC update (launcher.json's update_manifest, or the
     // environment's ECHOVR_UPDATE_MANIFEST): said here while it applies.
@@ -1199,11 +1172,9 @@ fn launcher(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         y,
         w,
         true,
-        "For a PC that only runs game servers. The launcher shows the Server host, Install, Mods, Plugins and Settings, and stops what it does in the background for playing: watching for Echo VR and the Quest, lobbies, friends, news and the moving background. Without the Server host it offers to get it.",
+        "For a PC that only runs game servers. The launcher shows Plugins and Settings, and stops what it does in the background for playing: watching for Echo VR and the Quest, lobbies, friends, news and the moving background.",
     );
     if flipped {
-        // Turned on: the Server host is offered (or turned on) again.
-        d.plugins.host_only_asked = false;
         d.save();
     }
     y += h + dz(6.0);
@@ -2264,7 +2235,6 @@ fn demo_sources() -> Vec<logs::Source> {
         s(logs::Kind::Echo, "pc-latest.r14-1.log", 2_400_000),
         s(logs::Kind::Echo, "pc-latest.r14-2.log", 1_900_000),
         s(logs::Kind::Echo, "pc-latest.r14-3.log", 1_550_000),
-        s(logs::Kind::Plugin, "nevr-20261004-171702.jsonl", 820_000),
         s(logs::Kind::Plugin, "NvrAssetPatches.log", 6_000),
     ]
 }
@@ -2390,7 +2360,7 @@ mod tests {
     fn says_what_goes() {
         assert_eq!(
             what_goes(&demo_sources()),
-            "It sends 8 log files (7.1 MB): from the launcher (1), EchoXR (2), Echo VR (3) and nEVR and its plugins (2)."
+            "It sends 7 log files (6.3 MB): from the launcher (1), EchoXR (2), Echo VR (3) and plugins and game servers (1)."
         );
         assert_eq!(
             what_goes(&demo_sources()[..1]),

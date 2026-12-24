@@ -451,7 +451,7 @@ fn poll_answer(status: u16, body: &Value) -> Result<Poll> {
 }
 
 /// A second session for the same account, as another device of it -- for echovrce.com
-/// inside the window, and for the game (nEVR), which renew (and so rotate) their own
+/// inside the window, and for the Echo-RS server host, which renew (and so rotate) their own
 /// refresh tokens: sharing the launcher's would sign one of them out. `token` is the
 /// launcher's session.
 pub fn link_device(token: &str) -> Result<Tokens> {

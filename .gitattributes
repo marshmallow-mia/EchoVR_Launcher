@@ -1,2 +1,3 @@
-# Signed test fixtures: checked out byte for byte (no CRLF on Windows), or their signatures fail.
+# Signed test fixtures and signed plugins: checked out byte for byte (no CRLF on Windows), or their signatures fail.
 src/core/testdata/nevr-release/** -text
+docs/plugins/rust-server-host/** -text

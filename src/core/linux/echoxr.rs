@@ -320,9 +320,7 @@ fn proton(steam_root: &Path, verb: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// GE-Proton into the launcher's folder, unless it is there: all the game servers need
-/// on Linux (they run through it with no Steam, each in a prefix of its own). Steam, EchoXR
-/// and the game's prefix are PLAY's ([`setup`]).
+/// GE-Proton into the launcher's folder, unless it is there.
 pub fn fetch_proton(cancel: &AtomicBool, on: &mut dyn FnMut(Step)) -> Result<()> {
     std::fs::create_dir_all(root())?;
     if !proton_dir().join("proton").is_file() {
@@ -459,21 +457,9 @@ pub fn host_path(wine: &str) -> Option<PathBuf> {
     host_path_in(&drives(), wine)
 }
 
-/// The launcher's GE-Proton's `proton` script.
-pub fn proton_script() -> PathBuf {
-    proton_dir().join("proton")
-}
-
 /// The launcher's GE-Proton's `wineserver`.
 pub fn wineserver() -> PathBuf {
     proton_dir().join("files/bin/wineserver")
-}
-
-/// A game server's own Proton data (its prefix is `pfx`), one per server setup `folder`:
-/// Proton starts a game only once everything else in its prefix has ended, so a server in
-/// the game's prefix would hold PLAY back; and stopping one server ends only that one.
-pub fn server_compat_data(folder: &str) -> PathBuf {
-    root().join("servers").join(folder)
 }
 
 /// The prefix's drives (`dosdevices`), as Wine has them.
@@ -570,8 +556,8 @@ pub fn game_command(
         tracing::info!("--play: LIBOVR_DLL_DIR={dir}");
         c.env("LIBOVR_DLL_DIR", dir);
     }
-    // nEVR (or an event build's EchoLoader) is the game's BugSplat64.dll, which Wine has no
-    // builtin of: the game's own folder wins without an override.
+    // EchoLoader 2 sits in the game's BugSplat64.dll slot, which Wine has no builtin of:
+    // the game's own folder wins without an override.
     if let Some((xr, manifest)) = xr {
         tracing::info!("--play: {} at {}", xr.name(), manifest.display());
         c.env("XR_RUNTIME_JSON", manifest)

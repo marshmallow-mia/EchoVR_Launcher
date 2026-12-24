@@ -82,9 +82,8 @@ pub fn game_args(profile: &LaunchProfile, lobby: Option<&str>) -> Vec<String> {
         if profile.spectator {
             args.push("-spectatorstream".into());
         }
-        // Always: nEVR (and EchoRelay's patch) take -windowed for "no headset"; with
-        // -noovr alone the game still starts Meta's runtime ("Failed to initialize the
-        // Oculus VR session"). Never in VR: it would start the game on the monitor.
+        // Always pass -windowed in Flat mode so the game doesn't try to initialize a VR
+        // headset session. Never in VR: it would start the game on the monitor.
         args.push("-windowed".into());
     }
     if let Some(l) = lobby {
@@ -343,7 +342,7 @@ mod tests {
         assert!(c.args.is_empty());
         assert_eq!(c.cwd, Path::new("C:/E/ready-at-dawn-echo-arena/bin/win7"));
 
-        // Flat: always in a window (-windowed is nEVR's "no headset"), Windowed or not.
+        // Flat: always in a window, Windowed or not.
         p.runtime = Runtime::Flat;
         assert_eq!(
             build(&p, exe, &Tools::default(), None).unwrap().args,
@@ -365,7 +364,7 @@ mod tests {
             vd_streamer: Some(streamer),
             ..Default::default()
         };
-        // In VR, Windowed left on doesn't start it flat (nEVR: -windowed = no headset).
+        // In VR, Windowed left on doesn't start it flat.
         p.runtime = Runtime::MetaLink;
         assert_eq!(
             build(&p, exe, &Tools::default(), None).unwrap().args,

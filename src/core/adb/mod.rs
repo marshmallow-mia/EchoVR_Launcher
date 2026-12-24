@@ -220,22 +220,6 @@ pub fn shell(script: &str) -> AdbResult {
     exec(&["shell", script])
 }
 
-/// Pushes a local file to an absolute remote *file* path.
-pub fn push_file(local: &Path, remote: &str) -> bool {
-    let local = local.to_string_lossy();
-    let r = exec(&["push", &local, remote]);
-    r.success() && pushed_data(&r.output)
-}
-
-/// True when adb's push summary reports a transfer.
-pub fn pushed_data(output: &str) -> bool {
-    output.contains("bytes") && !output.contains("0 files pushed")
-}
-
-pub fn pull(remote: &str, local: &Path) -> bool {
-    exec(&["pull", remote, &local.to_string_lossy()]).success()
-}
-
 /// Pulls the `remotes` into the folder `local` in one call, keeping their times (`-a`:
 /// without it every file is as new as the pull).
 pub fn pull_many(remotes: &[&str], local: &Path) -> bool {
@@ -355,14 +339,5 @@ mod tests {
         let other = diagnose("adb: error: failed to stat").unwrap();
         assert!(!is_identity_problem(other));
         assert_eq!(diagnose("Success"), None);
-    }
-
-    #[test]
-    fn push_summary() {
-        assert!(pushed_data(
-            "_data.zip: 1 file pushed, 0 skipped. 38.2 MB/s (123 bytes in 0.1s)"
-        ));
-        assert!(!pushed_data("adb: error: failed to copy"));
-        assert!(!pushed_data("0 files pushed. 123 bytes"));
     }
 }

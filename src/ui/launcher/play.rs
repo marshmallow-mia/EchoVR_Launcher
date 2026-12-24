@@ -39,7 +39,7 @@ const VD_SWITCH: &str = "vd-switch";
 /// An event build on Linux while Settings says "No headset": which VR to play it in.
 const EVENT_VR: &str = "event-vr";
 /// Echo VR's mod loader (`BugSplat64.dll`) was removed or blocked: allow it and repair?
-const NEVR_BLOCKED: &str = "nevr-blocked";
+const LOADER_BLOCKED: &str = "loader-blocked";
 /// PLAY on Linux would add Echo VR to Steam (Steam restarts): asked once.
 const PREPARE_LINUX: &str = "prepare-linux";
 /// A content pack stays off for changed game files: repair them? (On its own.)
@@ -66,8 +66,6 @@ const CARDS: [Dr; 2] = [
 const PICKER: Dr = Dr::new(878.0, 265.0, 260.0, 43.0);
 const PICKER_CAPTION_Y: f32 = 248.4;
 pub(super) const VERSION_MENU: &str = "version-picker";
-/// The Quest side's picker in the same place: nEVR's channel.
-pub(super) const QUEST_CHANNEL_MENU: &str = "quest-channel-picker";
 const PICKER_RADIUS: f32 = 8.0;
 /// The menu reaches from the picker to the column's right edge.
 const PICKER_MENU_W: f32 = INFO_RIGHT - PICKER.x;
@@ -112,9 +110,8 @@ pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         None => buttons(d, kit, ctx, a),
     }
     hero::switch(kit, "side", 0.0, &mut d.platform);
-    match d.platform {
-        Platform::Pc => version_picker(d, kit),
-        Platform::Quest => quest_channel_picker(d, kit, ctx),
+    if d.platform == Platform::Pc {
+        version_picker(d, kit);
     }
     news(d, kit);
     panel::at_right(kit, |k| now::show(d, k, ctx));
@@ -165,8 +162,8 @@ pub(super) fn answers(d: &mut Dashboard, ctx: &egui::Context) {
             _ => {}
         }
     }
-    if let Some(answer) = d.dialogs.take(NEVR_BLOCKED) {
-        let id = d.nevr_blocked.take();
+    if let Some(answer) = d.dialogs.take(LOADER_BLOCKED) {
+        let id = d.loader_blocked.take();
         match (answer, id) {
             (Answer::Button(0), Some(id)) => allow_and_repair(d, ctx, &id),
             (Answer::Button(1), _) => crate::core::platform::open_url("windowsdefender://threat"),
@@ -572,11 +569,10 @@ fn quest_action(d: &mut Dashboard) -> Action {
     let known = ready && d.quest_info.is_some();
     let quest_busy = d.busy_with(&[Res::Quest]);
     let busy = d.quest_conn.checking || d.quest_busy || quest_busy.is_some();
-    let job = hero::job_view(d, setup::QUEST_JOB);
     let mut a = Action::new();
     a.line.parts = quest_info(d);
     let game = d.quest_game();
-    if game.is_running() && job.is_none() {
+    if game.is_running() {
         // Running on the headset, as its API says over the network.
         let state = match game {
             crate::core::launcher::game::GameState::InMatch { .. } => "In a match",
@@ -598,18 +594,14 @@ fn quest_action(d: &mut Dashboard) -> Action {
         a.update_tip = "Close Echo VR on the headset first".into();
         return a;
     }
-    if job.as_ref().is_some_and(JobView::installs) || (known && !installed) {
-        a.not_installed("Not installed on this Quest", job.as_ref());
-        a.tip = "Echo VR isn't on your Quest yet. Click to install it".into();
+    if known && !installed {
+        (a.label, a.main, a.enabled, a.grey) = ("COMING SOON", Main::Nothing, false, true);
+        a.tip = quest::INSTALL_UNAVAILABLE.into();
+        a.line.parts = vec!["Not installed on this Quest".into()];
         a.line
             .parts
             .extend(d.quest_info.as_ref().and_then(|i| i.device.clone()));
     } else if installed {
-        a.job = job;
-        if let Some(job) = &a.job {
-            a.line.parts[0] = job_state(job);
-            a.line.parts.push(job.step());
-        }
         (a.main, a.enabled) = (Main::QuestPlay, !d.quest_busy);
         a.tip = "Start Echo VR on the headset".into();
     } else {
@@ -618,19 +610,15 @@ fn quest_action(d: &mut Dashboard) -> Action {
         a.enabled = !d.quest_conn.checking && !d.quest_busy;
         a.tip = "Look for your Quest over USB or Wi-Fi".into();
     }
-    let offered = d.quest_info.as_ref().and_then(|i| i.update_offered());
     a.update = Update::Quest;
-    a.update_enabled = installed && !busy;
+    a.update_enabled = d.launcher_ready() && !busy;
     a.update_busy = quest_busy;
-    a.update_tip = match offered {
-        Some(v) => format!("Update to nEVR {v}: install the newer build on your Quest"),
-        None => "Check for a newer nEVR build for your Quest".into(),
+    a.update_ready = d.launcher_ready();
+    a.update_tip = if d.launcher_ready() {
+        ready_tip(d, false, 0, true)
+    } else {
+        quest::INSTALL_UNAVAILABLE.into()
     };
-    // A launcher update comes along (after the Quest's).
-    a.update_ready = offered.is_some() || d.launcher_ready();
-    if d.launcher_ready() && a.update_enabled {
-        a.update_tip = format!("{}, then {}", a.update_tip, ready_tip(d, false, 0, true));
-    }
     a
 }
 
@@ -696,7 +684,7 @@ pub(super) fn quest_info(d: &Dashboard) -> Vec<String> {
 pub(super) fn job_state(job: &JobView) -> String {
     use super::JobKind;
     match job.kind {
-        JobKind::Install | JobKind::QuestInstall => "Installing".into(),
+        JobKind::Install => "Installing".into(),
         JobKind::Reinstall => "Repairing".into(),
         JobKind::Update => "Updating".into(),
         JobKind::Verify => "Checking files".into(),
@@ -850,7 +838,6 @@ fn run_update(d: &mut Dashboard, ctx: &egui::Context, update: Update) {
             d.queue_updates(ctx, plugins.into_iter().chain(launcher).collect());
         }
         Update::Quest => {
-            setup::quest_install(d, ctx, false);
             d.queue_updates(ctx, launcher.into_iter().collect());
         }
         Update::Nothing => {}
@@ -1180,70 +1167,6 @@ fn picker_face(
         return None;
     }
     enabled.then_some(r)
-}
-
-/// VERSION on the Quest side: nEVR's channel the Quest installs from, the way Crafter's
-/// Quest installer offers it: Stable (the default) or Beta, each with the release it has
-/// now. A pick is kept and the headset's offer read again, so the orange button says when
-/// it brings another release.
-fn quest_channel_picker(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
-    use crate::core::nevr_release::NevrChannel;
-    let current = d.state.quest_channel;
-    let busy = d.quest_conn.checking || d.quest_busy || d.busy_with(&[Res::Quest]).is_some();
-    let (enabled, tip) = if d.quest_game().is_running() {
-        (false, "Close Echo VR on the headset to switch channels")
-    } else if busy {
-        (false, "Wait until the Quest is done")
-    } else {
-        (
-            true,
-            "nEVR's channel your Quest installs from: click to switch",
-        )
-    };
-    let Some(r) = picker_face(kit, QUEST_CHANNEL_MENU, current.label(), enabled, tip) else {
-        return;
-    };
-    let info = d.quest_info.as_ref();
-    let items: Vec<MenuItem> = NevrChannel::ALL
-        .iter()
-        .map(|&c| {
-            // None: nEVR's manifest wasn't read (no headset yet).
-            let release = info.filter(|i| !i.channels.is_empty()).map(|i| {
-                i.channels
-                    .iter()
-                    .find(|(x, _)| *x == c)
-                    .and_then(|(_, v)| v.clone())
-            });
-            let on_it = |v: &str| info.is_some_and(|i| i.installed && i.nevr.as_deref() == Some(v));
-            let (detail, detail_color) = match release {
-                Some(Some(v)) if on_it(&v) => (format!("nEVR {v}  ·  Installed"), design::QUEST_ON),
-                Some(Some(v)) => (format!("nEVR {v}"), design::GREY),
-                Some(None) => ("No Quest release now".into(), design::GREY),
-                None => (String::new(), design::GREY),
-            };
-            MenuItem::Pick {
-                label: c.label().into(),
-                detail,
-                detail_color,
-                checked: c == current,
-                tip: c.note().into(),
-            }
-        })
-        .collect();
-    let w = r.width().max(dz(PICKER_MENU_W));
-    let anchor = egui::Rect::from_min_size(r.min, egui::vec2(w, r.height()));
-    if let Some(&c) = kit
-        .menu_at(QUEST_CHANNEL_MENU, anchor, &items)
-        .and_then(|i| NevrChannel::ALL.get(i))
-    {
-        if c != current {
-            d.state.quest_channel = c;
-            d.save();
-            if d.quest_conn.status == Some(Status::Ready) {
-                d.check_quest(ctx, false);
-            }
-        }
-    }
 }
 
 /// A version's job in the picker's menu: "Installing  ·  42%".
@@ -1656,8 +1579,8 @@ pub(super) fn try_start(d: &mut Dashboard, ctx: &egui::Context, lobby: Option<Jo
             None => start(d, ctx, None),
         };
     }
-    // The live build on an EchoRelay server a plugin chose: EchoLoader and EchoRelay's
-    // patch in nEVR's place first; then it starts. EchoVRCE's matches aren't there.
+    // The live build on an EchoRelay server a plugin chose: EchoLoader 2 and EchoRelay's
+    // patch first; then it starts. EchoVRCE's matches aren't there.
     if let Target::Installed(v) = d.target() {
         let echorelay = crate::core::launcher::mods::echorelay_for(&d.state, &v).is_some();
         if echorelay && lobby.is_some() {
@@ -1681,7 +1604,7 @@ pub(super) fn try_start(d: &mut Dashboard, ctx: &egui::Context, lobby: Option<Jo
             );
             return;
         }
-        if echorelay && !relay::live_in_place(&v) {
+        if echorelay && !relay::live_in_place(&v, true) {
             if let Some(busy) = d.busy_with(&[Res::Relay, Res::Version(v.id.clone())]) {
                 d.notify(&busy);
                 return;
@@ -1770,33 +1693,12 @@ fn start(d: &mut Dashboard, ctx: &egui::Context, lobby: Option<Join>) {
         );
         return;
     }
-    // The live build loads BugSplat64.dll (nEVR, the mod loader) at its start: without it,
-    // or blocked, Windows only says "unable to start correctly".
-    if cfg!(windows) && v.publisher_lock.is_none() {
-        use crate::core::launcher::mods::{loader_problem, SlotState};
-        let lead = match loader_problem(&v.bin_dir()) {
-            None | Some((_, SlotState::Ok)) => None,
-            Some((file, SlotState::Missing)) => Some(format!(
-                "{file}, part of Echo VR's mod loader (nEVR), is missing from {}.",
-                v.bin_dir().display()
-            )),
-            Some((file, SlotState::Blocked(e))) => Some(format!(
-                "{file}, part of Echo VR's mod loader (nEVR), can't be read ({e})."
-            )),
-        };
-        if let Some(lead) = lead {
-            ask_nevr_blocked(d, &v.id, &lead);
-            return;
-        }
-    }
     // An event build plays as your classic lobbies account (asked for before PLAY gets here).
     if v.publisher_lock.is_some() && d.state.relay_account.is_none() {
         return;
     }
-    // The folder as a start needs it: mods and the server (nEVR's config.yaml), EchoRelay's
-    // or the classic lobbies' files, EchoXR. The keeper writes it whenever it changes; once
-    // more now. Where EchoXR needs administrator rights (the Meta library's), PLAY's
-    // preparation does it.
+    // The folder as a start needs it: purge any legacy nEVR files, install EchoLoader 2,
+    // sync mods and server config (`_local/config.json`), EchoXR.
     if let Err(f) = ready::prepare_start(&d.state, &v) {
         if f.step == ready::Part::EchoXr && revive::needs_elevation(&f.error) {
             d.notify("EchoXR needs administrator rights for this folder: Echo VR starts once it's set up");
@@ -1811,6 +1713,25 @@ fn start(d: &mut Dashboard, ctx: &egui::Context, lobby: Option<Join>) {
             );
         }
         return;
+    }
+    // Check that EchoLoader 2 (`BugSplat64.dll`) wasn't quarantined/blocked right after
+    // being placed in the folder.
+    if cfg!(windows) && v.publisher_lock.is_none() {
+        use crate::core::launcher::mods::{loader_problem, SlotState};
+        let lead = match loader_problem(&v.bin_dir()) {
+            None | Some((_, SlotState::Ok)) => None,
+            Some((file, SlotState::Missing)) => Some(format!(
+                "{file}, Echo VR's mod loader (EchoLoader 2), is missing from {}.",
+                v.bin_dir().display()
+            )),
+            Some((file, SlotState::Blocked(e))) => Some(format!(
+                "{file}, Echo VR's mod loader (EchoLoader 2), can't be read ({e})."
+            )),
+        };
+        if let Some(lead) = lead {
+            ask_loader_blocked(d, &v.id, &lead);
+            return;
+        }
     }
     d.ready.applied(&d.state, &v);
     // Linux: through Steam's shortcut, which runs the launcher with --play.
@@ -1962,7 +1883,7 @@ impl LoginWatching {
         // A little slack: the game may open its log in the same second PLAY ran.
         let since = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
         LoginWatching {
-            watch: LoginWatch::new(root, since, crate::core::launcher::nevr::log_dirs()),
+            watch: LoginWatch::new(root, since),
             at: std::time::Instant::now(),
             since: std::time::Instant::now(),
             vd_meta: profile.runtime == Runtime::VirtualDesktop && profile.vd_via == VdVia::Meta,
@@ -2050,16 +1971,16 @@ pub(super) fn ask_pack_repair(d: &mut Dashboard, id: &str, pack: &str, at_play: 
 /// Echo VR can't start for its mod loader in version `id`'s folder (`lead`: what happened
 /// to it): most likely antivirus. Allow it in Windows Security and repair, or open Windows
 /// Security (answered in `show`).
-pub(super) fn ask_nevr_blocked(d: &mut Dashboard, id: &str, lead: &str) {
+pub(super) fn ask_loader_blocked(d: &mut Dashboard, id: &str, lead: &str) {
     tracing::warn!("{id}: {lead}");
-    d.nevr_blocked = Some(id.to_string());
+    d.loader_blocked = Some(id.to_string());
     let folder = d
         .state
         .version(id)
         .map(|v| v.bin_dir().display().to_string())
         .unwrap_or_else(|| "the game's folder".into());
     d.dialogs.options(
-        NEVR_BLOCKED,
+        LOADER_BLOCKED,
         "Windows blocked Echo VR's mod loader",
         &format!(
             "{lead} Echo VR can't start without it.\n\n\

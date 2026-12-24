@@ -1,8 +1,8 @@
-//! Mods page: the selected PC version's mod loader (nEVR runtime, the game's
-//! `BugSplat64.dll`) and what it did at the last start, its plugins (on or off, their
-//! arguments, the asset patches of NvrAssetPatches) and, in the right-hand card, the
-//! additional plugins that can still be installed. Everything is read on a worker (`core::launcher::mods`); changes go into the
-//! launcher's own files, never into the community update's.
+//! Mods page: the selected PC version's mod loader (EchoLoader 2, the game's
+//! `BugSplat64.dll`), its plugins (on or off, their arguments, the asset patches of
+//! NvrAssetPatches) and, in the right-hand card, the additional plugins that can still
+//! be installed. Everything is read on a worker (`core::launcher::mods`); changes go into
+//! the launcher's own files, never into the community update's.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -15,11 +15,11 @@ use super::{
 };
 use crate::core::launcher::catalog::Platform;
 use crate::core::launcher::catalogue;
+use crate::core::launcher::evr_runtime;
 use crate::core::launcher::mod_release::{ReleaseSpec, Signer, SignerStatus};
 use crate::core::launcher::mods::{
-    self, AssetPatch, Loader, ModCatalog, ModEntry, ModView, Plugin, PluginStatus, Source, Status,
+    self, AssetPatch, Loader, ModCatalog, ModEntry, ModView, Plugin, PluginStatus, Source,
 };
-use crate::core::launcher::nevr;
 use crate::core::launcher::plugin_settings;
 use crate::core::launcher::store::{InstalledVersion, Target};
 use crate::core::platform;
@@ -55,7 +55,6 @@ const READ_EVERY: Duration = Duration::from_secs(3);
 /// How often the published catalogue is looked for again while the built-in one shows.
 const CATALOG_RETRY: Duration = Duration::from_secs(5 * 60);
 
-const ADD_KEY: &str = "mods-add-dll";
 const REMOVE_KEY: &str = "mods-remove";
 const NEEDS_KEY: &str = "mods-needs";
 /// The first Get of a community mod: what that is, once.
@@ -86,6 +85,10 @@ pub(super) struct Mods {
     community: Option<ModEntry>,
     /// The version and mods "The game closed right after starting" asks about.
     crash: Option<(InstalledVersion, Vec<String>)>,
+    /// Published EVR-Runtime GitHub releases for the version dropdown.
+    runtime_releases: Option<Vec<evr_runtime::Release>>,
+    runtime_releases_loading: bool,
+    runtime_releases_failed: bool,
 }
 
 struct Editing {
@@ -127,6 +130,20 @@ impl Mods {
         self.catalog_loading = false;
         self.catalog = Some(c);
         self.catalog_at = Some(Instant::now());
+    }
+
+    pub(super) fn evr_releases_done(&mut self, result: Result<Vec<evr_runtime::Release>, String>) {
+        self.runtime_releases_loading = false;
+        match result {
+            Ok(list) => {
+                self.runtime_releases = Some(list);
+                self.runtime_releases_failed = false;
+            }
+            Err(e) => {
+                tracing::warn!("EVR-Runtime releases not loaded: {e}");
+                self.runtime_releases_failed = true;
+            }
+        }
     }
 
     /// How many times the files changed (a check of them is due again after).
@@ -237,6 +254,25 @@ fn refresh(d: &mut Dashboard, ctx: &egui::Context, v: &InstalledVersion) {
         d.worker
             .spawn(ctx, |tx| tx.send(Msg::ModCatalog(ModCatalog::load())));
     }
+    if d.mods.runtime_releases.is_none()
+        && !d.mods.runtime_releases_loading
+        && !d.mods.runtime_releases_failed
+    {
+        fetch_evr_releases(d, ctx);
+    }
+}
+
+fn fetch_evr_releases(d: &mut Dashboard, ctx: &egui::Context) {
+    if d.mods.runtime_releases_loading {
+        return;
+    }
+    d.mods.runtime_releases_loading = true;
+    d.mods.runtime_releases_failed = false;
+    d.worker.spawn(ctx, |tx| {
+        tx.send(Msg::EvrReleases(
+            evr_runtime::fetch_releases().map_err(|e| format!("{e:#}")),
+        ));
+    });
 }
 
 /// Refresh: the installed mods and the catalogue (with the dev folder's) read again now.
@@ -248,6 +284,7 @@ fn refresh_catalog(d: &mut Dashboard, ctx: &egui::Context) {
     d.mods.changed();
     d.worker
         .spawn(ctx, |tx| tx.send(Msg::ModCatalog(ModCatalog::load())));
+    fetch_evr_releases(d, ctx);
 }
 
 /// The answers to this page's dialogs.
@@ -342,11 +379,6 @@ fn answers(d: &mut Dashboard, ctx: &egui::Context) {
             install_with(d, ctx, &v, entry, first);
         }
     }
-    if let Some(a) = d.dialogs.take(ADD_KEY) {
-        if a.is_yes() {
-            add_from_disk(d, ctx);
-        }
-    }
     if let Some(a) = d.dialogs.take(REMOVE_KEY) {
         let file = d.mods.removing.take();
         if let (Some(file), true, Some(v)) = (file, a.is_yes(), version(d)) {
@@ -417,22 +449,6 @@ fn settings_busy(d: &Dashboard, v: &InstalledVersion, p: &Plugin) -> Option<&'st
         Some(sp) if sp.settings.all_live() => job_busy(d, v),
         _ => busy(d, v),
     }
-}
-
-/// "Add DLL" was confirmed: pick the file, then copy it in as a job.
-fn add_from_disk(d: &mut Dashboard, ctx: &egui::Context) {
-    let Some(v) = version(d) else {
-        return;
-    };
-    let Some(src) = rfd::FileDialog::new()
-        .add_filter("Mods (DLL)", &["dll"])
-        .pick_file()
-    else {
-        return;
-    };
-    run(d, ctx, &v, "Adding a mod", move |v, _, _| {
-        mods::add_local(v, &src).map(|f| format!("{f} is added: it loads at the next start"))
-    });
 }
 
 /// A version where mods don't apply: none installed (or still installing), or an event
@@ -535,8 +551,8 @@ fn not_available(d: &mut Dashboard, kit: &mut Kit, v: Option<&InstalledVersion>)
 
 // ---- the loader ----
 
-/// MOD LOADER: what is in the slot, what it did at the last start, and the switch for
-/// starting without mods.
+/// MOD LOADER: EVR-Runtime, Echo VR's mod loader (its version, stable or beta), the
+/// switches for mods and local plugins, and the mods/logs folders.
 fn loader_card(
     d: &mut Dashboard,
     kit: &mut Kit,
@@ -550,31 +566,205 @@ fn loader_card(
         kit.caps_text(x, y + dz(34.0), w, "Reading…", 16.0, design::BODY, 0.0);
         return;
     };
-    let (title, tag, color) = match &view.loader {
-        Loader::Nevr { version } => (
-            format!("nEVR runtime {}", short_version(version)),
-            "Active",
-            design::QUEST_ON,
-        ),
-        Loader::NevrIncomplete { version } => (
-            format!("nEVR runtime {}", short_version(version)),
-            "Incomplete",
-            design::DANGER,
-        ),
-        Loader::None => ("No mod loader".into(), "Not installed", design::GREY),
-        Loader::EchoRelay => ("EchoLoader".into(), "EchoRelay", design::QUEST_ON),
-        Loader::Unknown => ("Unknown BugSplat64.dll".into(), "Not ours", design::DANGER),
+    let rt = view.runtime.as_ref();
+    let ready = rt.is_some_and(|r| r.ready());
+    let other = rt.is_some_and(|r| r.loader == evr_runtime::LoaderKind::Other);
+    let on_beta = rt.is_some_and(|r| r.beta);
+    let title = match rt.and_then(|r| r.installed.as_deref()).filter(|_| ready) {
+        Some(ver) => format!("EVR-Runtime v{ver}"),
+        None => "EVR-Runtime".into(),
+    };
+    let (tag, color) = if ready && on_beta {
+        ("Active  ·  Beta", design::QUEST_ON)
+    } else if ready {
+        ("Active", design::QUEST_ON)
+    } else if other {
+        ("Replaces another hid.dll", design::QUEST_WARN)
+    } else {
+        ("Not installed", design::GREY)
     };
     let ty = y + dz(30.0);
     let g = kit.label_galley(&title, design::din(26.0), design::TEXT, w * 0.6);
     let tr = kit.put(x, ty, g);
     let tag_x = tr.max.x - kit.origin.x + dz(18.0);
     kit.dot_tag(tag_x, tr.center().y - kit.origin.y, tag, 14.0, color);
-    // Left: the main action (or the switch); right: the folders.
+    let top_y = dz(r.y + 16.0);
+    let mut top_right = x + w;
+    let busy = busy(d, v);
+    // The beta: the game's UPDATES menu offers EVR-Runtime's DevTest builds instead of stable.
+    if ready {
+        let beta = d.state.evr_beta;
+        let label = if beta { "Leave beta" } else { "Join beta" };
+        let bw = kit
+            .button_width(label, Some(Icon::Refresh), BTN_H)
+            .max(dz(150.0));
+        top_right -= bw;
+        if kit
+            .button(
+                "mods-runtime-beta",
+                top_right,
+                top_y,
+                bw,
+                BTN_H,
+                if beta { Tone::Blue } else { Tone::Dark },
+                Some(Icon::Refresh),
+                label,
+                busy.is_none(),
+                busy.unwrap_or(if beta {
+                    "Back to stable: the game's UPDATES menu offers the stable release again"
+                } else {
+                    "Get EVR-Runtime's beta builds: the game's UPDATES menu offers them as they come out"
+                }),
+            )
+            .clicked
+        {
+            d.state.evr_beta = !beta;
+            d.save();
+            if let Err(e) = evr_runtime::set_beta(&v.bin_dir(), !beta) {
+                tracing::warn!("EVR-Runtime: update channel not set: {e:#}");
+            }
+            if let Some(m) = d.mods.view.as_mut().and_then(|(_, m, _)| m.runtime.as_mut()) {
+                m.beta = !beta;
+            }
+        }
+        top_right -= dz(12.0);
+    }
+    // EVR-Runtime version selector (GitHub releases, Default: Latest).
+    let version_label = match d.state.evr_version.as_deref() {
+        Some(tag) => format!("Version: {tag}"),
+        None => "Version: Latest".into(),
+    };
+    let vw = (kit.button_width(&version_label, None, BTN_H) + dz(22.0)).max(dz(190.0));
+    top_right -= vw;
+    if let Some(why) = busy {
+        kit.button(
+            "mods-runtime-version",
+            top_right,
+            top_y,
+            vw,
+            BTN_H,
+            Tone::Dark,
+            None,
+            &version_label,
+            false,
+            why,
+        );
+    } else {
+        enum VersionPick {
+            Latest,
+            Tag(String),
+            Retry,
+            None,
+        }
+        let mut items = vec![MenuItem::Pick {
+            label: "Latest".into(),
+            detail: "Default · updates in game".into(),
+            detail_color: design::GREY,
+            checked: d.state.evr_version.is_none(),
+            tip: "Use the latest EVR-Runtime release from GitHub".into(),
+        }];
+        let mut picks = vec![VersionPick::Latest];
+        if let Some(releases) = &d.mods.runtime_releases {
+            if !releases.is_empty() {
+                items.push(MenuItem::Divider);
+                picks.push(VersionPick::None);
+                for rel in releases {
+                    let detail = if rel.prerelease {
+                        "Pre-release".to_string()
+                    } else if !rel.name.eq_ignore_ascii_case(&rel.tag) {
+                        rel.name.clone()
+                    } else {
+                        String::new()
+                    };
+                    items.push(MenuItem::Pick {
+                        label: rel.tag.clone(),
+                        detail,
+                        detail_color: if rel.prerelease {
+                            design::QUEST_WARN
+                        } else {
+                            design::GREY
+                        },
+                        checked: d.state.evr_version.as_deref() == Some(rel.tag.as_str()),
+                        tip: format!("Switch EVR-Runtime to GitHub release {}", rel.tag),
+                    });
+                    picks.push(VersionPick::Tag(rel.tag.clone()));
+                }
+            }
+        } else if d.mods.runtime_releases_loading {
+            items.push(MenuItem::Divider);
+            picks.push(VersionPick::None);
+            items.push(MenuItem::Row {
+                label: "Loading releases…".into(),
+                tip: String::new(),
+                enabled: false,
+            });
+            picks.push(VersionPick::None);
+        } else if d.mods.runtime_releases_failed {
+            items.push(MenuItem::Divider);
+            picks.push(VersionPick::None);
+            items.push(MenuItem::row(
+                "Retry loading releases",
+                "Fetch EVR-Runtime releases from GitHub again",
+            ));
+            picks.push(VersionPick::Retry);
+        }
+        let tip = "Choose which EVR-Runtime release from GitHub to use (default: Latest)";
+        if let Some(i) = kit.menu_button(
+            "mods-runtime-version",
+            &version_label,
+            &items,
+            top_right,
+            top_y,
+            vw,
+            BTN_H,
+            tip,
+        ) {
+            match picks.into_iter().nth(i) {
+                Some(VersionPick::Retry) => {
+                    let ctx = kit.ctx();
+                    fetch_evr_releases(d, &ctx);
+                }
+                Some(VersionPick::Latest) => {
+                    let changed = d.state.evr_version.is_some();
+                    d.state.evr_version = None;
+                    d.save();
+                    if ready && changed {
+                        let ctx = kit.ctx();
+                        let beta = d.state.evr_beta;
+                        run(d, &ctx, v, "Updating EVR-Runtime", move |v, cancel, on| {
+                            let ver =
+                                evr_runtime::install_version(&v.bin_dir(), None, beta, cancel, on)?;
+                            Ok(format!("EVR-Runtime {ver} (Latest) is installed"))
+                        });
+                    }
+                }
+                Some(VersionPick::Tag(tag)) => {
+                    let changed = d.state.evr_version.as_deref() != Some(tag.as_str());
+                    d.state.evr_version = Some(tag.clone());
+                    d.save();
+                    if ready || changed {
+                        let ctx = kit.ctx();
+                        let beta = d.state.evr_beta;
+                        let title = format!("Installing EVR-Runtime {tag}");
+                        run(d, &ctx, v, &title, move |v, cancel, on| {
+                            let ver = evr_runtime::install_version(
+                                &v.bin_dir(),
+                                Some(&tag),
+                                beta,
+                                cancel,
+                                on,
+                            )?;
+                            Ok(format!("EVR-Runtime {ver} ({tag}) is installed"))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Left: the main switches (or Install button); right: the folders.
     let by = bottom - BTN_H;
-    // The text above them, a size smaller when it would reach them (a narrow card, with
-    // the rail unfolded, and a long text: a path, a failed plugin, your own config).
-    let text = loader_text(view);
+    let text = loader_text(view, ready);
     let (text_y, room) = (ty + dz(46.0), by - ty - dz(46.0) - dz(6.0));
     let height = |size: f32| -> f32 {
         let g = kit.caps_block(&text, size, design::BODY, w);
@@ -586,7 +776,51 @@ fn loader_card(
         .unwrap_or(12.5);
     kit.caps_text(x, text_y, w, &text, size, design::BODY, dz(8.0));
     match &view.loader {
-        Loader::Nevr { .. } | Loader::EchoRelay => {
+        _ if !ready => {
+            let label = "Install EVR-Runtime";
+            let bw = kit
+                .button_width(label, Some(Icon::Download), BTN_H)
+                .max(dz(200.0));
+            if kit
+                .button(
+                    "mods-runtime-install",
+                    x,
+                    by,
+                    bw,
+                    BTN_H,
+                    Tone::Blue,
+                    Some(Icon::Download),
+                    label,
+                    busy.is_none(),
+                    busy.unwrap_or(if other {
+                        "Install EVR-Runtime, Echo VR's mod loader, in place of the other hid.dll (kept as hid.dll.replaced); plugins move to its local plugins"
+                    } else {
+                        "Install EVR-Runtime into this version now (PLAY also installs it)"
+                    }),
+                )
+                .clicked
+            {
+                let ctx = kit.ctx();
+                let beta = d.state.evr_beta;
+                let pinned = d.state.evr_version.clone();
+                run(d, &ctx, v, "Installing EVR-Runtime", move |v, cancel, on| {
+                    Ok(
+                        match evr_runtime::ensure(
+                            &v.bin_dir(),
+                            beta,
+                            pinned.as_deref(),
+                            cancel,
+                            on,
+                        )? {
+                            Some(ver) => format!("EVR-Runtime {ver} is installed"),
+                            None => "EVR-Runtime is already installed".into(),
+                        },
+                    )
+                });
+            }
+        }
+        // EVR-Runtime in place: its switches, whatever is in the crash reporter's slot.
+        _ => {
             let mut on = view.enabled;
             if kit.check(
                 "mods-off",
@@ -599,14 +833,69 @@ fn loader_card(
             ) {
                 write(d, v, |v| mods::set_enabled(v, on), |m| m.enabled = on);
             }
+            let mut local = view.local_plugins;
+            let lx = x + dz(165.0);
+            if kit.check(
+                "mods-local",
+                &mut local,
+                "Local plugins",
+                lx,
+                by + dz(5.0),
+                true,
+                "Allow unverified DLLs added from your computer to load (EchoLoader 2's, and EVR-Runtime's plugins\\local in its dev mode).",
+            ) {
+                let runtime = view.runtime.as_ref().is_some_and(|r| r.ready());
+                write(
+                    d,
+                    v,
+                    |v| {
+                        mods::set_local_plugins(v, local)?;
+                        // EVR-Runtime loads plugins/local only in its dev mode.
+                        if runtime {
+                            evr_runtime::set_dev(&v.bin_dir(), local)?;
+                        }
+                        Ok(())
+                    },
+                    |m| {
+                        m.local_plugins = local;
+                        if let Some(r) = m.runtime.as_mut().filter(|r| r.ready()) {
+                            r.dev = local;
+                        }
+                    },
+                );
+            }
         }
-        // The community update brings it: nothing to do here.
-        Loader::None | Loader::NevrIncomplete { .. } | Loader::Unknown => {}
     }
     let bin = v.bin_dir();
-    // Logs: where they are (the plugins' and nEVR's own), and how much nEVR writes.
     let mut right = x + w;
-    right = logs_menu(d, kit, v, view, &bin, right, by);
+    let plugin_logs = mods::log_dir(&bin);
+    let logs_label = "Mod logs";
+    let logs_w = kit
+        .button_width(logs_label, Some(Icon::Folder), BTN_H)
+        .max(dz(140.0));
+    right -= logs_w;
+    if kit
+        .button(
+            "mods-logs",
+            right,
+            by,
+            logs_w,
+            BTN_H,
+            Tone::Dark,
+            Some(Icon::Folder),
+            logs_label,
+            true,
+            &format!(
+                "{}: where each mod keeps its own log",
+                plugin_logs.display()
+            ),
+        )
+        .clicked
+    {
+        open_dir(d, &plugin_logs);
+    }
+    right -= dz(14.0);
+
     let (label, dir, tip) = (
         "Mods folder",
         mods::plugins_dir(v),
@@ -634,18 +923,12 @@ fn loader_card(
         open_dir(d, &dir);
     }
     right -= dz(14.0);
-    // A content pack kept off for this nEVR: the way to the one it needs.
-    let pack_waits = view.packs.iter().any(|p| p.record.enabled)
-        && matches!(view.loader, Loader::Nevr { .. })
-        && !view.loads_early
-        && !view.repacked
-        && !view.stray_dbgcore;
+
     // A content pack kept off for changed game files: the repair.
     let pack_repair = view.packs.iter().any(|p| p.record.enabled)
         && view.enabled
-        && matches!(view.loader, Loader::Nevr { .. })
-        && view.repacked
-        && !view.stray_dbgcore;
+        && matches!(view.loader, Loader::EchoLoader2)
+        && view.repacked;
     if pack_repair {
         let label = "Repair game files";
         let bw = kit.button_width(label, None, BTN_H).max(dz(150.0));
@@ -671,249 +954,38 @@ fn loader_card(
             super::versions::repair_game(d, &ctx, &id);
         }
     }
-    if pack_waits {
-        let label = "Get Beta's mod loader";
-        let bw = kit.button_width(label, None, BTN_H).max(dz(150.0));
-        right -= bw;
-        if kit
-            .button(
-                "mods-channel",
-                right,
-                by,
-                bw,
-                BTN_H,
-                Tone::Blue,
-                None,
-                label,
-                true,
-                "Switches the launcher to the Beta channel: its nEVR loads these mods. Asks first",
-            )
-            .clicked
-        {
-            super::settings::ask_channel(d, crate::core::launcher::update_check::Channel::Beta);
-        }
-    }
-}
-
-/// What a row of the Logs menu does.
-#[derive(Clone, Copy)]
-enum LogAct {
-    PluginLogs,
-    NevrLog,
-    Level(nevr::LogLevel),
-}
-
-/// The LOGS button: a menu with the two log folders (the plugins' own, and nEVR's) and,
-/// with nEVR in place, how much it logs. Returns the left edge of what it drew.
-fn logs_menu(
-    d: &mut Dashboard,
-    kit: &mut Kit,
-    v: &InstalledVersion,
-    view: &ModView,
-    bin: &std::path::Path,
-    right: f32,
-    by: f32,
-) -> f32 {
-    let label = "Logs";
-    let bw = (kit.button_width(label, None, BTN_H) + dz(30.0)).max(dz(150.0));
-    let plugin_logs = mods::log_dir(bin);
-    let nevr_log = nevr::log_dir();
-    let mut items = vec![
-        MenuItem::row(
-            "Mod logs folder",
-            &format!(
-                "{}: where each mod keeps its own log",
-                plugin_logs.display()
-            ),
-        ),
-        MenuItem::row(
-            "nEVR log folder",
-            &nevr_log.as_ref().map_or_else(
-                || "nEVR's log folder isn't known on this system".to_string(),
-                |p| {
-                    format!(
-                        "{}: nEVR's log of each start, and its crash records",
-                        p.display()
-                    )
-                },
-            ),
-        )
-        .unless(
-            nevr_log
-                .is_none()
-                .then_some("This system has no folder for it"),
-        ),
-    ];
-    let mut acts = vec![Some(LogAct::PluginLogs), Some(LogAct::NevrLog)];
-    if matches!(view.loader, Loader::Nevr { .. }) {
-        items.push(MenuItem::Divider);
-        acts.push(None);
-        if let Some(own) = nevr::own_log_filter(bin) {
-            items.push(
-                MenuItem::row(
-                    "Logging: your own filter is in use",
-                    &format!(
-                        "{} decides how much nEVR logs: the launcher leaves it as it is",
-                        own.display()
-                    ),
-                )
-                .unless(Some("Delete or rename that file to choose here")),
-            );
-            acts.push(None);
-        } else {
-            let l = d.state.nevr_logging;
-            for (level, name, detail, tip) in [
-                (
-                    nevr::LogLevel::Normal,
-                    "Normal",
-                    "info",
-                    "nEVR's own defaults: info and up, with the game's noisiest lines left out",
-                ),
-                (
-                    nevr::LogLevel::Detailed,
-                    "Detailed",
-                    "everything",
-                    "Debug lines too, and none of the game's lines left out: for finding a problem",
-                ),
-                (
-                    nevr::LogLevel::Quiet,
-                    "Quiet",
-                    "warnings",
-                    "Only warnings and errors",
-                ),
-            ] {
-                items.push(MenuItem::Pick {
-                    label: format!("Logging: {name}"),
-                    detail: detail.into(),
-                    detail_color: design::GREY,
-                    checked: l.level == level,
-                    tip: tip.into(),
-                });
-                acts.push(Some(LogAct::Level(level)));
-            }
-        }
-    }
-    let at = right - bw;
-    let picked = kit.menu_button(
-        "mods-logs",
-        label,
-        &items,
-        at,
-        by,
-        bw,
-        BTN_H,
-        "Open the logs' folders; with nEVR, set how much it logs",
-    );
-    if let Some(act) = picked.and_then(|i| acts.get(i).copied().flatten()) {
-        match act {
-            LogAct::PluginLogs => open_dir(d, &plugin_logs),
-            LogAct::NevrLog => {
-                if let Some(dir) = nevr_log {
-                    open_dir(d, &dir);
-                }
-            }
-            LogAct::Level(level) => set_logging(d, v, bin, |l| l.level = level),
-        }
-    }
-    at - dz(14.0)
-}
-
-/// Changes the logging choice, writes nEVR's log filter at once (a start writes it again)
-/// and says what applies when.
-fn set_logging(
-    d: &mut Dashboard,
-    v: &InstalledVersion,
-    bin: &std::path::Path,
-    change: impl FnOnce(&mut nevr::Logging),
-) {
-    change(&mut d.state.nevr_logging);
-    d.save();
-    if d.demo {
-        return;
-    }
-    match nevr::apply_logging(bin, &d.state.nevr_logging) {
-        Ok(nevr::LoggingStep::Done) => d.notify(&format!(
-            "Logging for {}: from the next start of Echo VR",
-            v.name
-        )),
-        Ok(nevr::LoggingStep::Own(own)) => d.notify(&format!(
-            "{} is your own: it decides how much nEVR logs",
-            own.display()
-        )),
-        Err(e) => d.dialogs.error(
-            "Couldn't change the logging",
-            &format!("{e:#}"),
-            Default::default(),
-        ),
-    }
-}
-
-/// "4.0.0" of "4.0.0+182.e418eaa" (or of "4.0.0-182-ge418eaa-dirty").
-fn short_version(v: &str) -> &str {
-    v.split(['+', '-']).next().unwrap_or(v)
 }
 
 /// What the loader card says under its title.
-fn loader_text(view: &ModView) -> String {
-    let last = view.status.as_ref().map(last_start);
+fn loader_text(view: &ModView, ready: bool) -> String {
     let pack = view
         .packs
         .iter()
         .find(|p| p.record.enabled)
         .map(|p| p.record.name.as_str());
+    let channel = if view.runtime.as_ref().is_some_and(|r| r.beta) {
+        "the beta"
+    } else {
+        "stable"
+    };
     match &view.loader {
-        Loader::Nevr { .. } if view.stray_dbgcore => "There is a dbgcore.dll beside the game (the old loader's place): nEVR won't start with it, so PLAY takes it out first.".into(),
-        Loader::Nevr { .. } if pack.is_some() && view.repacked => format!(
+        _ if !ready => {
+            "EVR-Runtime, Echo VR's mod loader, isn't in this version's folder yet. Press PLAY (or Install EVR-Runtime) to put it in place: another hid.dll there is set aside, and its plugins move to EVR-Runtime's local plugins.".into()
+        }
+        Loader::EchoLoader2 if pack.is_some() && view.repacked => format!(
             "An older installer changed this version's game files (EchoCombat's install.bat, as a rule). {} needs them as they shipped, so it stays off: Repair game files checks them and downloads the changed ones again.",
             pack.unwrap_or_default()
         ),
-        Loader::Nevr { .. } if pack.is_some() && !view.loads_early => format!(
-            "{} needs a nEVR that loads mods before the game reads its data (the Beta channel's, for now), so it stays off with this one.",
-            pack.unwrap_or_default()
-        ),
-        Loader::Nevr { .. } if !view.enabled => {
+        _ if !view.enabled => {
             "Mods are off: Echo VR starts with only the required mods.".into()
         }
-        Loader::Nevr { version } => {
-            let about = format!("Discord sign-in, friends and parties in the game, and the mods below. Build {version}.");
-            match last {
-                Some(l) => format!("{l} {about}"),
-                None => format!("It hasn't started yet: what it loads shows here after you PLAY. {about}"),
-            }
+        Loader::EchoLoader2 | Loader::None => format!(
+            "EVR-Runtime loads the enabled mods below before Echo VR starts and updates itself from the game's UPDATES menu ({channel})."
+        ),
+        Loader::Unknown => {
+            "BugSplat64.dll here is neither the game's original file nor the launcher's. Press PLAY or Repair game files to replace it.".into()
         }
-        Loader::None => "Echo VR runs without mods for now. nEVR runtime (Discord sign-in, friends and parties in the game, and mods) comes with the community update, the next time this version updates.".into(),
-        Loader::EchoRelay if !view.enabled => "Echo VR plays on an EchoRelay server: EchoLoader stands in for nEVR, with EchoRelay's patch. Mods are off: it loads only the required mods. Back to EchoVRCE in the Game server plugin puts nEVR back.".into(),
-        Loader::EchoRelay => "Echo VR plays on an EchoRelay server: EchoLoader stands in for nEVR, with EchoRelay's patch and the mods that are on here. Back to EchoVRCE in the Game server plugin puts nEVR back.".into(),
-        Loader::NevrIncomplete { .. } => "nEVR's second file, nevr-runtime.dll, is missing or from another version, and Echo VR doesn't start like this. Repair game files puts it back.".into(),
-        Loader::Unknown => "BugSplat64.dll here is neither the game's nor nEVR runtime. Repair game files puts the right one back.".into(),
     }
-}
-
-/// "Last start 2026-10-04 18:04: 3 mods loaded, 1 failed."
-fn last_start(s: &Status) -> String {
-    // nEVR names its log by the local time it started: 2026-10-04T18-04-05.123.
-    let when = s
-        .started
-        .split_once('T')
-        .filter(|(day, time)| day.len() == 10 && time.len() >= 5)
-        .map(|(day, time)| format!(" {day} {}", time[..5].replace('-', ":")))
-        .unwrap_or_default();
-    let count = |st: &str| s.plugins.iter().filter(|p| p.status == st).count();
-    let (loaded, failed, skipped) = (count("loaded"), count("failed"), count("skipped"));
-    if s.plugins.is_empty() && s.complete {
-        return format!("Last start{when}: no mods.");
-    }
-    let mut parts = vec![format!(
-        "{loaded} mod{} loaded",
-        if loaded == 1 { "" } else { "s" }
-    )];
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
-    }
-    if skipped > 0 {
-        parts.push(format!("{skipped} skipped"));
-    }
-    format!("Last start{when}: {}.", parts.join(", "))
 }
 
 // ---- the plugins ----
@@ -931,65 +1003,26 @@ fn plugins_card(
     let (x, y, w, bottom) = hero::card_frame(kit, r, "Installed mods");
     let editable = view.is_some_and(|m| m.loader.editable());
     let busy = busy(d, v);
-    // "Add DLL" on the title's row.
-    let label = "Add DLL";
-    let bw = kit
-        .button_width(label, Some(Icon::Folder), BTN_H)
-        .max(dz(160.0));
-    // Plugins from disk aren't verified: only with local plugins on.
-    let local = view.is_some_and(|v| v.local_plugins);
-    let tip = match (editable, busy, local) {
-        (false, ..) => "Needs the mod loader (nEVR)",
-        (true, Some(why), _) => why,
-        (true, None, false) => "Mods from your computer are off for this version (for mod makers: x-local-plugins: true in its _local/config.yaml turns them on)",
-        (true, None, true) => "Add a mod's DLL from your computer",
-    };
-    if kit
-        .button(
-            "mods-add",
-            x + w - bw,
-            dz(r.y + 16.0),
-            bw,
-            BTN_H,
-            Tone::Dark,
-            Some(Icon::Folder),
-            label,
-            editable && busy.is_none() && local,
-            tip,
-        )
-        .clicked
-    {
-        d.dialogs.confirm(
-            ADD_KEY,
-            "Add a mod",
-            "A mod's DLL is a program that runs inside Echo VR with the same rights as the game and you: add only DLLs from people you trust.\n\nIt is copied into the game's mods folder and loads at the next start.",
-            DlgIcon::Warning,
-        );
-    }
     let Some(view) = view else {
         return;
     };
     let rows = rows(view, d.mods.editing.as_ref(), vr_installed(d));
     if rows.is_empty() {
-        // Add DLL works only with local plugins on (_local/config.yaml).
-        let text = if view.local_plugins {
-            "No mods here. The community update brings the asset patches; More mods has more, and Add DLL takes one from your computer."
-        } else {
-            "No mods here. The community update brings the asset patches, and More mods has more."
-        };
+        let text =
+            "No mods here. The community update brings the asset patches, and More mods has more.";
         kit.caps_text(x, y, w, text, 15.5, design::BODY, 0.0);
         return;
     }
     let locked = !editable || !view.enabled;
     // Why the switches are off, for their tips.
     let locked_why = if !editable {
-        Some("Needs the mod loader (nEVR) in this version")
+        Some("Install EchoLoader 2 first")
     } else if !view.enabled {
         Some("Mods are off: tick Mods on first")
     } else {
         None
     };
-    let current = matches!(view.loader, Loader::Nevr { .. });
+    let current = matches!(view.loader, Loader::EchoLoader2);
     let names = names(d.mods.catalog.as_ref());
     // Each plugin (with its options and asset patches) in a tile of its own.
     let pad = dz(TILE_PAD);
@@ -1039,15 +1072,8 @@ fn plugins_card(
                             current,
                             busy,
                             held: !p.verified && !view.local_plugins,
-                            pack_off: (p.pack.is_some() && p.enabled)
-                                .then_some(if view.repacked {
-                                    Some("Off: game files changed")
-                                } else if !view.loads_early {
-                                    Some("Off: needs Beta's nEVR")
-                                } else {
-                                    None
-                                })
-                                .flatten(),
+                            pack_off: (p.pack.is_some() && p.enabled && view.repacked)
+                                .then_some("Off: game files changed"),
                             left_out: view.left_out.get(&p.file.to_ascii_lowercase()).cloned(),
                             quarantined: view
                                 .quarantined
@@ -1074,6 +1100,7 @@ fn plugins_card(
                         asset_row(d, k, v, a, x, ry, why)
                     }
                     Row::Options(n) => options_rows(d, k, ctx, v, x, ry, w, *n),
+                    Row::Local(p) => local_row(d, k, v, p, view.local_plugins, x, ry, w),
                 }
             }
         }
@@ -1513,11 +1540,11 @@ struct Look {
     update: Option<(ModEntry, catalogue::Offer)>,
     /// Where the release it was installed from is in signing.
     signer: Option<SignerStatus>,
-    /// The launcher can change the mods (nEVR is there).
+    /// The launcher can change the mods (EchoLoader 2 is supported here).
     editable: bool,
     /// Mods are off, or can't be changed: the switches don't work.
     locked: bool,
-    /// nEVR (its log tells what happened at the last start).
+    /// EchoLoader 2 is currently installed in the slot.
     current: bool,
     busy: Option<&'static str>,
     /// Not verified, and local plugins are off: it isn't loaded.
@@ -1534,14 +1561,14 @@ struct Look {
 }
 
 /// Why a plugin that isn't verified doesn't load, and how to change that.
-const HELD_TIP: &str = "Not from the community update or the catalogue: it loads only when mods from your computer are on (for mod makers: x-local-plugins: true in this version's _local/config.yaml)";
+const HELD_TIP: &str = "Not from the community update or the catalogue: tick Local plugins above to allow DLLs from your computer";
 
-/// The VR parts above the plugins: not nEVR's, the launcher puts them in place.
+/// The VR parts above the plugins: the launcher puts them in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VrPart {
     /// EchoXR's OpenXR layer: Linux's VR (always), Windows' SteamVR instead of Revive.
     EchoXr,
-    /// EchoXR Hands: its plugin (nEVR's view of it, once there) and finger bridge.
+    /// EchoXR Hands: its plugin and finger bridge.
     Hands,
 }
 
@@ -1554,12 +1581,14 @@ enum Row<'a> {
     Asset(&'a AssetPatch, bool),
     /// The options of the plugin above, with this many arguments.
     Options(usize),
+    /// One of EVR-Runtime's local plugins (`plugins/local/`).
+    Local(&'a evr_runtime::LocalPlugin),
 }
 
 impl Row<'_> {
     fn height(&self) -> f32 {
         match self {
-            Row::Plugin(_) | Row::Vr(..) => dz(ROW_H),
+            Row::Plugin(_) | Row::Vr(..) | Row::Local(_) => dz(ROW_H),
             Row::Assets(_) | Row::Asset(..) => dz(SUB_H),
             Row::Options(n) => dz(ARG_H) * (*n as f32 + 1.0) + dz(12.0),
         }
@@ -1570,6 +1599,10 @@ impl Row<'_> {
 /// options when open, and the asset patches under NvrAssetPatches.
 fn rows<'a>(view: &'a ModView, editing: Option<&Editing>, vr: VrInstalled) -> Vec<Row<'a>> {
     let mut out = Vec::new();
+    // EVR-Runtime's local plugins first (EVR-Runtime itself is the Mod loader card).
+    if view.runtime.is_some() {
+        out.extend(view.runtime_local.iter().map(Row::Local));
+    }
     let hands = |p: &&Plugin| {
         p.file
             .eq_ignore_ascii_case(crate::core::echoxr_hands::PLUGIN)
@@ -1611,10 +1644,10 @@ fn state(p: &Plugin) -> Option<(&'static str, Color32)> {
     if !p.enabled {
         return None;
     }
-    match p.status.as_ref()?.status.as_str() {
-        "loaded" => None,
-        "skipped" => Some(("Skipped", design::QUEST_WARN)),
-        _ => Some(("Failed", design::RED)),
+    if p.status.as_ref()?.loaded() {
+        None
+    } else {
+        Some(("Failed", design::RED))
     }
 }
 
@@ -1629,7 +1662,7 @@ fn detail(p: &Plugin) -> String {
         return format!("{}  ·  {e}", p.file);
     }
     // The version installed from the catalogue (it has the prerelease part a DLL's own
-    // MAJOR.MINOR.PATCH lacks), else the one nEVR read at the last start.
+    // MAJOR.MINOR.PATCH lacks), else the version reported by the plugin.
     let version = match (&p.source, p.version.is_empty()) {
         (Source::Catalog { version, .. }, _) if !version.is_empty() => Some(format!("v{version}")),
         (_, false) => Some(format!("v{}", p.version)),
@@ -1691,7 +1724,7 @@ fn plugin_row(
             "Download its new version (it loads at the next start)".to_string()
         };
         let tip = match (editable, busy) {
-            (false, _) => "Needs the mod loader (nEVR) in this version",
+            (false, _) => "Install EchoLoader 2 first",
             (true, Some(why)) => why,
             (true, None) => ready_tip.as_str(),
         };
@@ -1795,9 +1828,9 @@ fn plugin_row(
             .is_some_and(|e| e.file.eq_ignore_ascii_case(&p.file));
         let tone = if open { Tone::Blue } else { Tone::Dark };
         let tip = if editable {
-            "The arguments nEVR hands this mod"
+            "The arguments passed to this mod"
         } else {
-            "Needs the mod loader (nEVR)"
+            "Install EchoLoader 2 first"
         };
         if a.button(k, &key("options"), tone, None, "Arguments", editable, tip) {
             d.mods.editing = if open { None } else { Some(Editing::of(v, p)) };
@@ -1848,7 +1881,7 @@ fn plugin_row(
             });
         }
     }
-    // What needs looking at: only nEVR says what it loaded.
+    // What needs looking at for this plugin row.
     if let Some((note, _)) = &look.quarantined {
         let tip = format!(
             "Turned off for everyone ({note}), and its file set aside. A fixed version \
@@ -1886,7 +1919,7 @@ fn plugin_row(
     let mut on = p.enabled;
     let can = editable && !locked && p.present && !p.required && !look.held;
     let tip = if !editable {
-        "Needs the mod loader (nEVR)"
+        "Install EchoLoader 2 first"
     } else if look.held {
         HELD_TIP
     } else if p.required {
@@ -2254,7 +2287,7 @@ fn hands_detail() -> String {
     )
 }
 
-/// EchoXR Hands' row, while it is on (installed): what nEVR did with its plugin, finger
+/// EchoXR Hands' row, while it is on (installed): its plugin and finger
 /// sharing, its settings and Remove (it goes back to More mods); what it
 /// does under it.
 #[allow(clippy::too_many_arguments)]
@@ -2359,6 +2392,7 @@ fn extra_height(d: &Dashboard, k: &Kit, row: &Row, w: f32) -> f32 {
         }
         Row::Vr(VrPart::EchoXr, _) => echoxr_detail(cfg!(target_os = "linux") && !d.demo),
         Row::Vr(VrPart::Hands, _) => hands_detail(),
+        Row::Local(p) => local_detail(p),
         _ => return 0.0,
     };
     let g = detail_lines(k, &text, w);
@@ -2590,20 +2624,6 @@ fn options_rows(
                     .filter(|(key, _)| !key.trim().is_empty())
                     .map(|(key, value)| (key.trim().to_string(), value.clone()))
                     .collect();
-                // nEVR reads ${…} as an environment variable: an unset one and no plugin
-                // loads. The options stay open to change it.
-                let env = args.iter().find(|(k, v)| {
-                    crate::core::launcher::nevr::expands_env(k)
-                        || crate::core::launcher::nevr::expands_env(v)
-                });
-                if let Some((key, _)) = env {
-                    d.dialogs.error(
-                        "Couldn't save the arguments",
-                        &format!("{key}: nEVR reads ${{…}} as an environment variable, and when that isn't set it loads no mods at all. Leave it out."),
-                        Default::default(),
-                    );
-                    return;
-                }
                 d.mods.editing = None;
                 let shown = args.clone();
                 write(
@@ -2830,7 +2850,7 @@ pub(super) fn settings_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context)
         .fields()
         .any(|f| f.has_value() && *f.store(&s) == plugin_settings::Store::Args);
     let why_not = settings_busy(d, &v, &p)
-        .or((needs_loader && !editable).then_some("Needs the mod loader (nEVR)"));
+        .or((needs_loader && !editable).then_some("Install EchoLoader 2 first"));
     let enabled = why_not.is_none() && !d.demo;
 
     let (w, h) = (dz(1180.0), dz(900.0));
@@ -3238,24 +3258,6 @@ fn get(d: &mut Dashboard, ctx: &egui::Context, v: &InstalledVersion, m: &ModEntr
         );
         return;
     }
-    // The nEVR it needs (only checked here: an installed mod is never turned off for it).
-    if let Some(range) = m.requires.nevr.as_deref() {
-        if let Some(have) = mods::nevr_version(v) {
-            let have_short = have.split('+').next().unwrap_or(&have).to_string();
-            if !crate::core::semver::in_range(&have, range, true) {
-                d.dialogs.info(
-                    "Needs another nEVR",
-                    &format!(
-                        "{} {} needs nEVR {range}, and {} has nEVR {have_short}. Advanced settings → \
-                         Launcher channel: Beta brings the newest nEVR; or ask its maker for a version \
-                         that runs on this one.",
-                        m.name, m.version, v.name
-                    ),
-                );
-                return;
-            }
-        }
-    }
     // A mod that's on and can't run beside it (either way round): one of them goes off first.
     let on: Vec<(String, String, Vec<String>)> = d
         .mods
@@ -3631,7 +3633,7 @@ fn entry(
             .max(dz(110.0));
         right -= bw;
         let why = match e {
-            _ if !editable => Some("Needs the mod loader (nEVR) in this version"),
+            _ if !editable => Some("Install EchoLoader 2 first"),
             _ => busy,
         };
         let tip = why.unwrap_or(match e {
@@ -3789,14 +3791,11 @@ fn showcase() -> serde_json::Value {
 
 /// A made-up catalogue mod and a DLL that fails to load, for the layout tests only.
 fn made_up_plugins() -> Vec<Plugin> {
-    let status = |file: &str, name: &str, version: &str, st: &str, error: &str| PluginStatus {
+    let status = |file: &str, name: &str, version: &str, error: &str| PluginStatus {
         file: file.into(),
         name: name.into(),
         version: version.into(),
-        api: 5,
-        status: st.into(),
         error: error.into(),
-        ..Default::default()
     };
     let plugin = |file: &str, name: &str, source: Source, st: PluginStatus| Plugin {
         file: file.into(),
@@ -3823,19 +3822,13 @@ fn made_up_plugins() -> Vec<Plugin> {
                 id: "combat-stats".into(),
                 version: "0.3.0".into(),
             },
-            status("CombatStats.dll", "combat_stats", "0.3.0", "loaded", ""),
+            status("CombatStats.dll", "combat_stats", "0.3.0", ""),
         ),
         plugin(
             "MyTweak.dll",
             "MyTweak",
             Source::Local,
-            status(
-                "MyTweak.dll",
-                "MyTweak",
-                "",
-                "failed",
-                "missing NvrPluginGetInfo export",
-            ),
+            status("MyTweak.dll", "MyTweak", "", "missing EchoLoader export"),
         ),
         Plugin {
             release: true,
@@ -3846,7 +3839,7 @@ fn made_up_plugins() -> Vec<Plugin> {
                     id: "match-timer".into(),
                     version: "1.1.0".into(),
                 },
-                status("MatchTimer.dll", "match_timer", "1.1.0", "loaded", ""),
+                status("MatchTimer.dll", "match_timer", "1.1.0", ""),
             )
         },
     ]
@@ -3909,14 +3902,11 @@ fn made_up_catalog() -> Vec<ModEntry> {
 
 /// The Mods page for snapshots, as a player has it (`variant`: no loader yet, a plugin's options open...).
 fn demo(variant: Option<SnapVariant>) -> Mods {
-    let status = |file: &str, name: &str, version: &str, st: &str, error: &str| PluginStatus {
+    let status = |file: &str, name: &str, version: &str, error: &str| PluginStatus {
         file: file.into(),
         name: name.into(),
         version: version.into(),
-        api: 5,
-        status: st.into(),
         error: error.into(),
-        ..Default::default()
     };
     let plugin = |file: &str, name: &str, source: Source, st: Option<PluginStatus>| Plugin {
         file: file.into(),
@@ -3937,7 +3927,7 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
     };
     let bare = variant == Some(SnapVariant::ModsNoLoader);
     let long = variant == Some(SnapVariant::ModsLongText);
-    // What a player really has: nEVR's Asset Patches. The layout tests (long text, every control)
+    // What a player really has: Asset Patches. The layout tests (long text, every control)
     // get a made-up catalogue mod and a broken DLL of their own; they aren't published.
     let mut plugins = vec![plugin(
         "NvrAssetPatches.dll",
@@ -3947,7 +3937,6 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
             "NvrAssetPatches.dll",
             "NvrAssetPatches",
             "1.2.0",
-            "loaded",
             "",
         )),
     )];
@@ -3968,7 +3957,7 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
             file,
             "EchoXRHands",
             Source::Shipped,
-            Some(status(file, "EchoXRHands", "0.4.0", "loaded", "")),
+            Some(status(file, "EchoXRHands", "0.4.0", "")),
         );
         p.required = false;
         let (settings, origin) = plugin_settings::describe(file, None, None).expect("built in");
@@ -4008,8 +3997,7 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
             "CombatStats.dll",
             "combat_stats",
             "0.3.0",
-            "skipped",
-            "",
+            "failed to initialize",
         ));
     }
     if bare {
@@ -4029,23 +4017,25 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
         loader: if bare {
             Loader::None
         } else {
-            Loader::Nevr {
-                version: "4.0.1".into(),
-            }
+            Loader::EchoLoader2
         },
         enabled: true,
-        status: (!bare).then(|| Status {
-            started: "2026-10-04T18-04-05.123".into(),
-            complete: true,
-            plugins: plugins.iter().filter_map(|p| p.status.clone()).collect(),
-        }),
         plugins,
-        stray_dbgcore: false,
         packs: Vec::new(),
         loads_early: true,
         repacked: false,
         left_out: Default::default(),
         quarantined: Default::default(),
+        runtime: Some(crate::core::launcher::evr_runtime::Status {
+            loader: crate::core::launcher::evr_runtime::LoaderKind::Evr,
+            installed: Some("0.10.6".into()),
+            dev: variant != Some(SnapVariant::ModsLocked),
+            beta: false,
+        }),
+        runtime_local: vec![crate::core::launcher::evr_runtime::LocalPlugin {
+            file: "MyTestPlugin.dll".into(),
+            enabled: true,
+        }],
         assets_enabled: true,
         asset_patches: [
             "netgun_combustion",
@@ -4081,37 +4071,108 @@ fn demo(variant: Option<SnapVariant>) -> Mods {
         view: Some(("pc-latest".into(), view, Some(Instant::now()))),
         catalog: Some(catalog),
         editing,
+        runtime_releases: Some(vec![
+            evr_runtime::Release {
+                tag: "v0.10.6".into(),
+                name: "v0.10.6".into(),
+                prerelease: false,
+                sha256: None,
+            },
+            evr_runtime::Release {
+                tag: "v0.10.5".into(),
+                name: "v0.10.5".into(),
+                prerelease: false,
+                sha256: None,
+            },
+            evr_runtime::Release {
+                tag: "devtest".into(),
+                name: "DevTest".into(),
+                prerelease: true,
+                sha256: None,
+            },
+        ]),
         ..Default::default()
+    }
+}
+
+/// One of EVR-Runtime's local plugins: on or off, and Remove.
+#[allow(clippy::too_many_arguments)]
+fn local_row(
+    d: &mut Dashboard,
+    k: &mut Kit,
+    v: &InstalledVersion,
+    p: &evr_runtime::LocalPlugin,
+    local_on: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) {
+    let busy = busy(d, v);
+    let key = |what: &str| format!("mods-local-{what}-{}", p.file);
+    let mut a = Actions::new(x, y, w);
+    if a.button(
+        k,
+        &key("remove"),
+        Tone::Dark,
+        None,
+        "Remove",
+        busy.is_none(),
+        busy.unwrap_or("Delete this DLL from EVR-Runtime's plugins\\local"),
+    ) {
+        let file = p.file.clone();
+        match evr_runtime::remove_local(&v.bin_dir(), &file) {
+            Ok(()) => d.notify(&format!("{file} is removed")),
+            Err(e) => d.dialogs.error(
+                "Couldn't remove the plugin",
+                &format!("{e:#}"),
+                Default::default(),
+            ),
+        }
+        d.mods.changed();
+    }
+    let mut on = p.enabled;
+    if k.check(
+        &key("on"),
+        &mut on,
+        &p.file,
+        x,
+        y + dz(NAME_Y),
+        busy.is_none(),
+        busy.unwrap_or("Load this DLL at the next start (off: kept in plugins\\local\\disabled)"),
+    ) {
+        let file = p.file.clone();
+        if let Err(e) = evr_runtime::set_local_enabled(&v.bin_dir(), &file, on) {
+            d.dialogs.error(
+                "Couldn't change the plugin",
+                &format!("{e:#}"),
+                Default::default(),
+            );
+        }
+        d.mods.changed();
+    }
+    let tags = [
+        Some(("Local", design::SUBTLE)),
+        (!local_on && p.enabled).then_some(("Waits for Local plugins", design::QUEST_WARN)),
+    ];
+    name_tags(k, x, &a, &p.file, tags.into_iter().flatten());
+    let g = detail_lines(k, &local_detail(p), w);
+    k.put(x + dz(INDENT), y + dz(DETAIL_Y), g);
+}
+
+fn local_detail(p: &evr_runtime::LocalPlugin) -> String {
+    if p.enabled {
+        format!("EVR-Runtime plugin  ·  plugins\\local\\{}", p.file)
+    } else {
+        format!(
+            "EVR-Runtime plugin, off  ·  plugins\\local\\disabled\\{}",
+            p.file
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn says_what_the_last_start_did() {
-        let p = |st: &str| PluginStatus {
-            status: st.into(),
-            ..Default::default()
-        };
-        let mut s = Status {
-            started: "2026-10-04T18-04-05.123".into(),
-            plugins: vec![p("loaded"), p("failed"), p("failed")],
-            complete: true,
-        };
-        assert_eq!(
-            last_start(&s),
-            "Last start 2026-10-04 18:04: 1 mod loaded, 2 failed."
-        );
-        s.started = "?".into();
-        s.plugins = vec![p("loaded"), p("loaded"), p("skipped")];
-        assert_eq!(last_start(&s), "Last start: 2 mods loaded, 1 skipped.");
-        s.plugins.clear();
-        assert_eq!(last_start(&s), "Last start: no mods.");
-        assert_eq!(short_version("4.0.0+182.e418eaa"), "4.0.0");
-        assert_eq!(short_version("4.0.0-182-ge418eaa-dirty"), "4.0.0");
-    }
 
     /// A plugin's asset patches and options share its tile; the next plugin starts one.
     #[test]
@@ -4180,19 +4241,18 @@ mod tests {
         // Not started yet: nothing to say.
         assert_eq!(state(&p), None);
         p.status = Some(PluginStatus {
-            status: "failed".into(),
-            error: "missing NvrPluginGetInfo export".into(),
+            error: "missing EchoLoader export".into(),
             ..Default::default()
         });
         assert_eq!(state(&p).map(|s| s.0), Some("Failed"));
-        assert_eq!(detail(&p), "a.dll  ·  missing NvrPluginGetInfo export");
+        assert_eq!(detail(&p), "a.dll  ·  missing EchoLoader export");
         p.enabled = false;
         assert_eq!(state(&p), None);
         p.present = false;
         assert_eq!(state(&p).map(|s| s.0), Some("Missing"));
         p.present = true;
         p.enabled = true;
-        p.status.as_mut().unwrap().status = "loaded".into();
+        p.status.as_mut().unwrap().error.clear();
         assert_eq!(state(&p), None);
     }
 

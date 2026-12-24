@@ -53,7 +53,7 @@ pub struct Published {
     pub sha: Option<String>,
     /// When it was published (RFC 3339).
     pub at: String,
-    /// What its first comment says it is ("nEVR runtime 5.2.1").
+    /// What its first comment says it is.
     pub title: String,
     pub incomplete: bool,
 }
@@ -342,7 +342,7 @@ pub fn timeline(h: &History, url: &str, overlays: &[&str]) -> Vec<State> {
             .iter()
             .flatten()
             .rev()
-            .find(|p| p.sha.is_some() && p.title.starts_with("nEVR runtime "))
+            .find(|p| p.sha.is_some() && !p.title.is_empty())
             .map(|p| p.title.clone())
             .unwrap_or(m.title.clone());
         let state = State {
@@ -456,14 +456,6 @@ pub fn going_back(now: &Manifest, mut back: Manifest) -> Manifest {
     back
 }
 
-/// What a state is called: "nEVR 5.2.1", else the update of its day.
-pub fn label(s: &State) -> String {
-    if let Some(v) = s.title.strip_prefix("nEVR runtime ") {
-        return format!("nEVR {}", v.split(['+', '-']).next().unwrap_or(v));
-    }
-    format!("the update of {}", s.at.get(..10).unwrap_or(&s.at))
-}
-
 /// What a state is called by when it came out: "the update of 2026-10-30 15:47 UTC".
 pub fn label_by_time(s: &State) -> String {
     format!(
@@ -476,6 +468,10 @@ pub fn label_by_time(s: &State) -> String {
 mod tests {
     use super::*;
 
+    fn label(s: &State) -> String {
+        format!("the update of {}", s.at.get(..10).unwrap_or(&s.at))
+    }
+
     fn p(sha: Option<&str>, at: &str, title: &str) -> Published {
         Published {
             sha: sha.map(str::to_string),
@@ -485,54 +481,26 @@ mod tests {
         }
     }
 
-    const MAIN: &str = "https://release.echovr.de/updates-nevr/update.manifest";
-    const BETA: &str = "https://release.echovr.de/updates-nevr-beta/update.manifest";
+    const MAIN: &str = "https://release.echovr.de/updates/update.manifest";
+    const BETA: &str = "https://release.echovr.de/updates-beta/update.manifest";
 
     fn history() -> History {
         let mut h = History::default();
         h.updates.insert(
-            "updates-nevr/update.manifest".into(),
+            "updates/update.manifest".into(),
             vec![
-                p(
-                    Some("m401"),
-                    "2026-10-06T14:25:48+00:00",
-                    "nEVR runtime 4.0.1",
-                ),
-                p(
-                    Some("m410"),
-                    "2026-10-11T17:45:44+00:00",
-                    "nEVR runtime 4.1.0",
-                ),
-                p(
-                    Some("m521"),
-                    "2026-10-19T08:44:00+00:00",
-                    "nEVR runtime 5.2.1",
-                ),
+                p(Some("m1"), "2026-10-06T14:25:48+00:00", "update 1"),
+                p(Some("m2"), "2026-10-11T17:45:44+00:00", "update 2"),
+                p(Some("m3"), "2026-10-19T08:44:00+00:00", "update 3"),
             ],
         );
         h.updates.insert(
-            "updates-nevr-beta/update.manifest".into(),
+            "updates-beta/update.manifest".into(),
             vec![
-                p(
-                    Some("b401"),
-                    "2026-10-10T10:17:26+00:00",
-                    "nEVR runtime 4.0.1+3.9b56520",
-                ),
-                p(
-                    Some("bnone"),
-                    "2026-10-11T17:45:44+00:00",
-                    "empty, the beta is main now (nEVR 4.1.0).",
-                ),
-                p(
-                    Some("b521"),
-                    "2026-10-17T20:09:49+00:00",
-                    "nEVR runtime 5.2.1",
-                ),
-                p(
-                    Some("bnone2"),
-                    "2026-10-19T08:44:30+00:00",
-                    "nothing of its own",
-                ),
+                p(Some("b1"), "2026-10-10T10:17:26+00:00", "beta 1"),
+                p(Some("bnone"), "2026-10-11T17:45:44+00:00", ""),
+                p(Some("b3"), "2026-10-17T20:09:49+00:00", "beta 3"),
+                p(Some("bnone2"), "2026-10-19T08:44:30+00:00", ""),
             ],
         );
         h
@@ -542,7 +510,14 @@ mod tests {
     fn main_goes_through_its_own_versions() {
         let t = timeline(&history(), MAIN, &[]);
         let labels: Vec<_> = t.iter().map(label).collect();
-        assert_eq!(labels, ["nEVR 4.0.1", "nEVR 4.1.0", "nEVR 5.2.1"]);
+        assert_eq!(
+            labels,
+            [
+                "the update of 2026-10-06",
+                "the update of 2026-10-11",
+                "the update of 2026-10-19",
+            ]
+        );
         assert!(t.iter().all(|s| s.overlays.is_empty()));
     }
 
@@ -557,32 +532,29 @@ mod tests {
             got,
             [
                 // Before the history has an overlay: main alone.
-                ("m401", "-"),
-                ("m401", "b401"),
-                ("m410", "bnone"),
-                ("m410", "b521"),
-                ("m521", "b521"),
-                ("m521", "bnone2"),
+                ("m1", "-"),
+                ("m1", "b1"),
+                ("m2", "bnone"),
+                ("m2", "b3"),
+                ("m3", "b3"),
+                ("m3", "bnone2"),
             ]
         );
-        assert_eq!(label(&t[3]), "nEVR 5.2.1");
-        // An overlay without a runtime of its own: main's.
-        assert_eq!(label(&t[2]), "nEVR 4.1.0");
-        assert_eq!(label(&t[1]), "nEVR 4.0.1");
+        assert_eq!(label(&t[3]), "the update of 2026-10-17");
     }
 
     #[test]
     fn incomplete_or_taken_away_parts_are_never_a_state() {
         let mut h = history();
-        h.updates.get_mut("updates-nevr/update.manifest").unwrap()[1].incomplete = true;
+        h.updates.get_mut("updates/update.manifest").unwrap()[1].incomplete = true;
         let t = timeline(&h, MAIN, &[]);
         assert_eq!(
             t.iter().map(|s| s.main.as_str()).collect::<Vec<_>>(),
-            ["m401", "m521"]
+            ["m1", "m3"]
         );
         // An overlay taken away is no overlay.
         h.updates
-            .get_mut("updates-nevr-beta/update.manifest")
+            .get_mut("updates-beta/update.manifest")
             .unwrap()
             .push(p(None, "2026-10-20T00:00:00+00:00", "none"));
         let t = timeline(&h, MAIN, &[BETA]);
@@ -645,7 +617,7 @@ mod tests {
         assert_eq!(m.adds().count(), 1);
     }
 
-    /// Against release.echovr.de (needs network): main's nEVR versions, every manifest read
+    /// Against release.echovr.de (needs network): main's update versions, every manifest read
     /// from the store by its checksum.
     #[test]
     #[ignore]
@@ -654,7 +626,6 @@ mod tests {
         let t = timeline(&h, pc_update::PC_MANIFEST_URL, &[]);
         let labels: Vec<_> = t.iter().map(label).collect();
         println!("{labels:?}");
-        assert!(labels.ends_with(&["nEVR 4.1.0".to_string(), "nEVR 5.2.1".to_string()]));
         for s in &t {
             let (m, text) = manifest_of(pc_update::PC_MANIFEST_URL, s, &text).unwrap();
             assert_eq!(pc_update::sha256_hex(text.as_bytes()), s.main);

@@ -149,6 +149,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-server-host"
+version = "0.1.1"
+dependencies = [
+ "echovr-plugin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -195,13 +204,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "server-host"
-version = "1.1.2"
-dependencies = [
- "echovr-plugin",
 ]
 
 [[package]]

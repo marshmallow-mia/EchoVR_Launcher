@@ -3,9 +3,8 @@
 //! A pack is a zip of `plugins/` (its plugins and their settings files) and
 //! `content/<content>/` (its content pack: manifests, the packages they add, script DLLs
 //! and `content.json`). [`OVERLAY_PLUGIN`], a plugin from the mods catalogue, serves the
-//! content pack in place of the stock game files while Echo runs. nEVR has to load it
-//! before the game reads its data (`early: true`, which needs a nEVR with the early load
-//! pass: [`nevr_loads_early`]). The game's own files never change; with the pack off the
+//! content pack in place of the stock game files while Echo runs. EchoLoader 2 loads it
+//! before the game reads its data. The game's own files never change; with the pack off the
 //! game is stock.
 //!
 //! The Mods page treats a pack as one mod: its plugins are on, off and removed together
@@ -21,9 +20,7 @@ use super::catalog;
 
 /// The plugin that serves content packs.
 pub const OVERLAY_PLUGIN: &str = "NvrContentOverlay.dll";
-/// Where content packs go, beside `plugins/` in `bin/win10`. For a runtime that loads plugins
-/// from nEVR's root they are mirrored into the root's `content` before each start
-/// ([`super::nevr_root::plugins_into`]), where NvrContentOverlay 1.1.0 on reads them.
+/// Where content packs go, beside `plugins/` in `bin/win10`.
 pub const CONTENT: &str = "content";
 
 /// A catalogue entry's pack.
@@ -36,7 +33,7 @@ pub struct PackSpec {
     pub size: Option<u64>,
     /// Its content pack: `content/<content>/` in the zip, and what the overlay serves.
     pub content: String,
-    /// Its plugins (`plugins/<file>` in the zip), in the order nEVR loads them.
+    /// Its plugins (`plugins/<file>` in the zip), in load order.
     pub plugins: Vec<String>,
 }
 
@@ -52,7 +49,7 @@ impl PackSpec {
             bail!("{id}'s pack has an invalid content id {:?}", self.content);
         }
         for p in &self.plugins {
-            let reserved = [super::mods::SLOT, super::nevr::RUNTIME, OVERLAY_PLUGIN]
+            let reserved = [super::mods::SLOT, super::mods::NEVR_RUNTIME, OVERLAY_PLUGIN]
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(p));
             if !super::mods::is_plugin_file(p) || reserved {
@@ -193,17 +190,6 @@ pub fn unpack(zip: impl Read + Seek, spec: &PackSpec, staging: &Path) -> Result<
         settings,
         content,
     })
-}
-
-/// Pure: whether the nEVR build `slot` (its bytes) has the early load pass content packs
-/// need (it logs "... marked early").
-pub fn loads_early(slot: &[u8]) -> bool {
-    slot.windows(12).any(|w| w == b"marked early")
-}
-
-/// Whether the nEVR in `bin`'s slot has the early load pass.
-pub fn nevr_loads_early(bin: &Path) -> bool {
-    super::mods::slot_facts(bin).1
 }
 
 /// The game's folder for the one whose `bin/win10` is `bin`.
@@ -432,14 +418,6 @@ mod tests {
         assert!(refused(&with(("../evil.dll", b"x"))), "a path climbing out");
         assert!(refused(&base[..2]), "no content.json");
         assert!(refused(&[base[0], base[2]]), "a missing plugin");
-    }
-
-    #[test]
-    fn knows_a_nevr_with_the_early_pass() {
-        assert!(loads_early(
-            b"..[NEVR.PLUGIN] early pass: %zu plugin(s) marked early; .."
-        ));
-        assert!(!loads_early(b"nEVR 4.0.1"));
     }
 
     #[test]

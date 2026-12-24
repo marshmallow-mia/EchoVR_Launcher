@@ -24,19 +24,6 @@
       "homepage": "",
       "icon": "controller",
       "size": 23870
-    },
-    {
-      "id": "server-host",
-      "name": "Server host",
-      "summary": "Run Echo VR game servers on this PC with nEVR: start and stop them, watch their consoles, and keep them running while the launcher is closed.",
-      "description": "Run Echo VR game servers on this PC with nEVR: add servers, start and stop them, see what each one does and its live console. They sign in as their own account, register with EchoVRCE, start again after every match, and keep running while the launcher is closed. Windows, and Linux through the launcher's Proton.",
-      "author": "marshmallow-mia",
-      "version": "1.0.0",
-      "url": "https://release.echovr.de/launcher/plugins/server-host-1.0.0.zip",
-      "sha256": "dab03f9fe480e6c02439a1c4456ec06279e2a007783f8f17a6a1a58b04eaed97",
-      "homepage": "",
-      "icon": "globe",
-      "size": 68907
     }
   ]
 }

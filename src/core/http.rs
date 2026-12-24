@@ -154,11 +154,6 @@ pub(crate) fn build_with(connect_timeout: Duration, read: Option<Duration>) -> C
 #[error("cancelled")]
 pub struct Cancelled;
 
-/// Error for a body longer than the caller allowed ([`get_capped`]): not the file asked for.
-#[derive(Debug, thiserror::Error)]
-#[error("the server sent more than {0} bytes")]
-pub struct TooLarge(pub u64);
-
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Cancelled>().is_some()
 }
@@ -326,56 +321,6 @@ pub fn download_checked(
     download_to(url, dest, cancel)
 }
 
-/// The client for what must come from exactly the URL asked for (nEVR's signed releases):
-/// it follows no redirect.
-fn exact_client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        #[cfg(not(any(windows, target_os = "macos")))]
-        {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
-        Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(STALL_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("HTTP client")
-    })
-}
-
-/// Writes at most `max` bytes from exactly `url` (no redirect) to `sink`; returns how many
-/// and their sha256. More than `max` is an error, whatever length the server announced.
-pub fn get_capped(
-    url: &str,
-    max: u64,
-    sink: &mut dyn std::io::Write,
-    cancel: Option<&AtomicBool>,
-) -> Result<(u64, String)> {
-    use sha2::{Digest, Sha256};
-    block_on(async {
-        let mut resp = exact_client()
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        if resp.status().as_u16() != 200 {
-            bail!("GET {url}: server responded with {}", resp.status());
-        }
-        let (mut sha, mut size) = (Sha256::new(), 0u64);
-        while let Some(chunk) = next_chunk(&mut resp, cancel).await? {
-            size += chunk.len() as u64;
-            if size > max {
-                return Err(anyhow::Error::new(TooLarge(max)).context(format!("GET {url}")));
-            }
-            sink.write_all(&chunk).context("write")?;
-            sha.update(&chunk);
-        }
-        Ok((size, hex::encode(sha.finalize())))
-    })
-}
-
 fn file_of(url: &str) -> &str {
     url.rsplit('/').next().unwrap_or(url)
 }
@@ -445,7 +390,7 @@ pub fn plugin_get(url: &str) -> Result<String> {
     })
 }
 
-/// A launcher plugin's POST of JSON: (status, body), as [`post_json`].
+/// A launcher plugin's POST of JSON: (status, body).
 pub fn plugin_post(url: &str, body: &serde_json::Value) -> Result<(u16, String)> {
     block_on(async {
         let resp = plugin_client()

@@ -751,10 +751,7 @@ mod tests {
         let sha = "AB".repeat(32);
         let low = sha.to_lowercase();
         assert_eq!(
-            by_checksum(
-                "https://release.echovr.de/updates-nevr/BugSplat64.dll",
-                &sha
-            ),
+            by_checksum("https://release.echovr.de/updates/LibOVRRT64_1.dll", &sha),
             [
                 format!("https://cdn.echovr.de/store/sha256/ab/{low}"),
                 format!("https://release.echovr.de/store/sha256/ab/{low}"),
@@ -823,7 +820,7 @@ mod tests {
         for path in [
             "launcher/mods.json",
             "launcher/plugins.json",
-            "updates-nevr/update.manifest",
+            "updates/update.manifest",
             "launcher/download/SHA256SUMS",
         ] {
             let url = format!("{ORIGIN}{path}");
@@ -836,25 +833,20 @@ mod tests {
         }
         // A big file: the CDN's copy only if it matches.
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("{ORIGIN}updates-nevr/BugSplat64.dll");
-        let manifest = text(
-            &format!("{ORIGIN}updates-nevr/update.manifest"),
-            INDEX_TIMEOUT,
-        )
-        .unwrap()
-        .unwrap();
-        let sha = manifest
+        let manifest = text(&format!("{ORIGIN}updates/update.manifest"), INDEX_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let (file, sha) = manifest
             .lines()
             .find_map(|l| {
                 l.split_whitespace()
                     .collect::<Vec<_>>()
                     .get(..3)
-                    .and_then(|w| {
-                        (w[0] == "add" && w[1] == "BugSplat64.dll").then(|| w[2].to_string())
-                    })
+                    .and_then(|w| (w[0] == "add").then(|| (w[1].to_string(), w[2].to_string())))
             })
             .unwrap();
-        let dest = dir.path().join("BugSplat64.dll");
+        let url = format!("{ORIGIN}updates/{file}");
+        let dest = dir.path().join("downloaded.bin");
         crate::core::http::download_checked(&url, &sha, &dest, None).unwrap();
         assert!(crate::core::download::sha256_matches(&dest, &sha));
         // A zip whose checksum only the index has (as the game's).

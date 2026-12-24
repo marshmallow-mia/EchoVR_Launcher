@@ -569,21 +569,8 @@ aa  Echo_VR_Launcher-0.11.18-linux.zip
     fn the_running_exe_can_be_moved_aside() {
         let exe = std::env::current_exe().unwrap();
         let old = old_name(&exe);
-        // A virus scanner can hold the freshly built test binary for a moment ("used by
-        // another process", os error 32): tried again for up to 5 s.
-        let again = |f: &dyn Fn() -> std::io::Result<()>| {
-            for _ in 0..50 {
-                match f() {
-                    Err(e) if e.raw_os_error() == Some(32) => {
-                        std::thread::sleep(Duration::from_millis(100))
-                    }
-                    r => return r,
-                }
-            }
-            f()
-        };
-        again(&|| std::fs::rename(&exe, &old)).unwrap();
-        again(&|| std::fs::copy(&old, &exe).map(|_| ())).unwrap();
+        std::fs::rename(&exe, &old).unwrap();
+        std::fs::copy(&old, &exe).unwrap();
         assert!(exe.is_file());
         // The renamed one is still in use: it goes at the next start (here: when it can).
         let _ = std::fs::remove_file(&old);

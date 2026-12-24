@@ -64,6 +64,8 @@ pub enum Icon {
     Pinned,
     /// A puzzle piece: the launcher's plugins (the rail's Plugins page).
     Puzzle,
+    /// Stacked server rack blades: the built-in Echo-RS Server Host page.
+    Server,
 }
 
 /// What a control reports back.
@@ -410,6 +412,15 @@ pub fn icon_at(p: &egui::Painter, icon: Icon, o: Pos2, s: f32, c: Color32) {
             p.circle_stroke(pt(0.5, 0.5), s * 0.42, st);
             line(vec![pt(0.5, 0.44), pt(0.5, 0.74)]);
             p.circle_filled(pt(0.5, 0.29), s / 16.0, c);
+        }
+        Icon::Server => {
+            for (y0, y1) in [(0.14, 0.44), (0.56, 0.86)] {
+                let blade = Rect::from_min_max(pt(0.12, y0), pt(0.88, y1));
+                p.rect_stroke(blade, s * 0.08, st, StrokeKind::Middle);
+                let cy = (y0 + y1) * 0.5;
+                p.circle_filled(pt(0.28, cy), s * 0.05, c);
+                line(vec![pt(0.46, cy), pt(0.76, cy)]);
+            }
         }
     }
 }
