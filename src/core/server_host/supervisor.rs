@@ -87,7 +87,7 @@ pub fn main() -> i32 {
     if std::env::args().nth(2).as_deref() == Some("link") {
         return match link_from_terminal() {
             Ok(who) => {
-                println!("Saved: the servers register with EchoVRCE as {who}.");
+                println!("Linked: the servers register with EchoVRCE as {who}.");
                 0
             }
             Err(e) => {
@@ -530,37 +530,28 @@ fn spawn_update_check(force: bool, cancel: Arc<AtomicBool>) -> Receiver<UpdateEv
     rx
 }
 
-/// Terminal helper (`--server-host link`) for headless servers without a desktop UI: asks
-/// for the account the servers register as, and checks it before keeping it.
+/// Terminal helper (`--server-host link`) for headless servers without a desktop UI.
 fn link_from_terminal() -> Result<String> {
-    use crate::core::echovrce;
-    let ask = |what: &str| -> Result<String> {
-        print!("{what}: ");
-        std::io::Write::flush(&mut std::io::stdout())?;
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
-    };
-    let id = echovrce::discord_id(&ask("Your Discord ID")?)
-        .context("A Discord ID is a number of 17 to 20 digits.")?;
-    // What is typed isn't shown (Linux, macOS).
-    let echo = |on: bool| {
-        if cfg!(unix) {
-            let _ = std::process::Command::new("stty")
-                .arg(if on { "echo" } else { "-echo" })
-                .status();
+    use crate::core::echovrce::{self, Poll};
+    let code = echovrce::request_code()?;
+    println!(
+        "Approve the code {} at {} while signed in as your EchoVRCE account (expires in {} min).",
+        code.code,
+        echovrce::approve_url(&code.code),
+        code.expires_in.as_secs() / 60
+    );
+    let until = Instant::now() + code.expires_in;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_secs(3));
+        match echovrce::poll(&code.code) {
+            Ok(Poll::Approved(t)) => {
+                let acc = super::save_account_from_tokens(&t)?;
+                return Ok(acc.name());
+            }
+            Ok(Poll::Pending) => {}
+            Err(e) if echovrce::is_unavailable(&e) => {}
+            Err(e) => return Err(e),
         }
-    };
-    echo(false);
-    let password = ask("Your EchoVRCE password");
-    echo(true);
-    println!();
-    let password = password?;
-    echovrce::password_sign_in(&id, &password)?;
-    let mut cfg = Config::load();
-    cfg.sign_in = super::SignIn::Discord;
-    cfg.discord_id = id.clone();
-    cfg.password = password;
-    cfg.save()?;
-    Ok(format!("Discord ID {id}"))
+    }
+    anyhow::bail!("The code ran out: run it again.")
 }

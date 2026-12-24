@@ -91,7 +91,7 @@ fn binary_check() -> Check {
 fn connection_check(cfg: &Config) -> Check {
     match cfg.sign_in {
         SignIn::Discord => match cfg.account() {
-            Some(id) => {
+            Some(account) => {
                 let host_count = guilds_on_file()
                     .map(|g| g.iter().filter(|x| x.host).count())
                     .unwrap_or(0);
@@ -103,14 +103,17 @@ fn connection_check(cfg: &Config) -> Check {
                 check(
                     "Connection",
                     Level::Good,
-                    format!("The servers register with EchoVRCE as Discord ID {id}.{extra}"),
+                    format!(
+                        "The servers register with EchoVRCE as {}.{extra}",
+                        account.name()
+                    ),
                     Fix::None,
                 )
             }
             None => check(
                 "Connection",
                 Level::Bad,
-                "No EchoVRCE account yet. Enter your Discord ID and EchoVRCE password.",
+                "No EchoVRCE account yet. Sign the servers in on the Settings tab.",
                 Fix::SignIn,
             ),
         },
