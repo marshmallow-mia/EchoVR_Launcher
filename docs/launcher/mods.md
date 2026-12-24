@@ -48,37 +48,41 @@ the runtime goes in before the host, and Undo update puts both back.
 
 ### Echo VR on the Quest
 
-From 0.13.0-alpha.8 on the Quest gets nEVR's signed APK, the same for every player: the
-`quest-apk` of a release in the same signed manifest (package `com.readyatdawn.r15`; its
-`version_code` and `signer_cert_sha256` must be there), downloaded from the manifest's own
-folder and checked by size and sha256 (`src/core/launcher/quest.rs`). Which release, the
-player picks under VERSION on Play's Quest side: nEVR's `stable` channel (the default) or
-its `beta`, the release that channel has in nEVR's manifest now, the way Crafter's Quest
-installer does it. Nothing of ours is read for it (from 0.13.11 on; before, a
-`# nEVR quest:` line in `/quest/updates-nevr*/` on release.echovr.de said, and older
-launchers still read it there). A channel without a Quest release says so and installs
-nothing.
+The app is made on the player's PC, for their headset (`src/core/launcher/quest.rs`,
+`src/core/apk/`). Nothing is installed that doesn't match its checksum:
 
-Only nEVR-signed files go onto the headset: the APK and the release's `game-data` zip (from
-0.13.11 on; 0.13.4 to 0.13.10 also pushed the unsigned community list in
-release.echovr.de's `/quest/updates/`, which the launcher no longer reads).
+- the original Echo VR, `quest/base/echostore.apk`, and its game data, `quest/base/_data.zip`,
+  from `cdn.readyatdusk.com`, else `cdn2.readyatdusk.com`. Both SHA-256s are in the launcher;
+- `evr-runtime-quest.zip` from EVR-Runtime's latest stable release on GitHub, with the
+  SHA-256 published beside it. Its `patch.json` (format 1) lists the files to add or replace,
+  the bytes to change (with the SHA-256 of each file before and after) and the permissions
+  and features for the app's manifest. A kit in another format, for another package or that
+  doesn't fit the original is refused.
 
-nEVR's APKs share one signing key, so an update goes on in place (`adb install -r -g`): the
-settings, the sign-in and the app's own data stay. Play offers it only when the channel's
-release is newer than what is installed (or what is installed isn't nEVR's): moving from a
-newer Beta to an older Stable doesn't go back by itself, Reinstall does. Only when the update
-in place doesn't go through (another signer, `INSTALL_FAILED_UPDATE_INCOMPATIBLE`; a newer
-build, `INSTALL_FAILED_VERSION_DOWNGRADE`; any other refusal), when Echo VR is only in
-another profile, or when the player presses Reinstall, is it a clean install: Android
-deletes `Android/media/com.readyatdawn.r15` and the app's data with the app, so everything
-the player has in its `files/` except `_data` (game data) and `_temp` (crashes) is copied off
-first (`RAD/` with the settings, `_local/`, `afk/`, ...) into the launcher's
-`downloads/quest-settings/`. When that copy fails nothing is uninstalled. The copy goes back
+The result is signed (APK Signature Scheme v2 and v3) with the headset's own key,
+`/sdcard/EchoVRInstaller/echo-vr-signing-key.pem`: the file the EchoVR Installer app keeps its
+key in, so either can install over what the other put on. The key is read over adb for the
+signing and never logged; the PC keeps no copy. When the headset has none, one is made and
+stored there; when the headset doesn't say, or the file can't be read, the install stops.
+
+An Echo VR signed with that key is replaced in place (`adb install -r -g`): the settings, the
+sign-in and the game data stay. Only when Android can't do that (another signer,
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`; a newer build, `INSTALL_FAILED_VERSION_DOWNGRADE`; a key
+made just now), or when Echo VR is only in another profile, is the old one uninstalled. By
+then everything is downloaded, and the player's settings are copied off, because Android
+deletes `Android/media/com.readyatdawn.r15` with the app: what is in that folder, in `files/`
+and in EVR-Runtime's `files/EVR/`, without what is downloaded again (`_data`, content packs,
+runtime versions) and crashes. When that copy fails, nothing is uninstalled. It goes back
 after the install and is deleted only once it is back, so a failed install keeps it for the
-next one. The game data is the release's `game-data` zip from nEVR's folder, whose sha256
-must be the signed one; it is copied only when one of that entry's `contents` is missing (or
-another size) in `/sdcard/Android/media/com.readyatdawn.r15/files` or `/sdcard/readyatdawn`.
-Afterwards the headset's versionCode must be the release's, and its data complete.
+next one. Any other refusal is shown and changes nothing.
+
+Afterwards EVR-Runtime updates itself from UPDATES in the game. The launcher offers "Update
+now" for an Echo VR without EVR-Runtime, and Repair (the same install again) for one with it.
+
+To try it: `ECHOVR_TEST_QUEST=<folder> cargo test makes_the_real_app -- --ignored` makes the
+app from `echostore.apk` and `evr-runtime-quest.zip` in that folder, and
+`ECHOVR_TEST_QUEST_ADB=<address>:5555 cargo test installs_on_a_headset -- --ignored
+--nocapture` installs on a headset (with `ECHOVR_TEST_QUEST_DO=info` it only looks).
 
 **nEVR's root.** From nevr-runtime #1104 on (ADR 0012 there), the host loads its runtime
 only from nEVR's root, `%LOCALAPPDATA%\nevr\echovr` (the Wine prefix's on Linux), never from

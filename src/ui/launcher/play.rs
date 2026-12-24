@@ -233,6 +233,8 @@ enum Main {
     PrepareLinux,
     QuestConnect,
     QuestPlay,
+    /// Asks, then puts Echo VR onto the headset.
+    QuestInstall,
     /// Close Echo VR on the headset.
     QuestStop,
     /// Nothing to play yet: open the Install page.
@@ -246,6 +248,8 @@ enum Main {
 enum Update {
     Pc(Box<InstalledVersion>),
     Quest,
+    /// An older Echo VR on the headset: asks, then puts the current one on.
+    QuestInstall,
     Nothing,
 }
 
@@ -337,7 +341,9 @@ fn explain_disabled(d: &Dashboard, a: &mut Action) {
             (None, Update::Quest) if d.quest_conn.status != Some(Status::Ready) => {
                 "Connect your Quest first".into()
             }
-            (None, Update::Quest) => "Install Echo VR on your Quest first".into(),
+            (None, Update::Quest) if !d.quest_info.as_ref().is_some_and(|i| i.installed) => {
+                "Install Echo VR on your Quest first".into()
+            }
             (None, Update::Pc(v)) if d.files_in_use(v).is_some() => {
                 d.files_in_use(v).unwrap_or_default().into()
             }
@@ -563,6 +569,10 @@ fn pc_action(d: &mut Dashboard) -> Action {
 
 // ---- Quest ----
 
+/// An older Echo VR on the headset: what "Update now" does about it.
+pub(super) const OLD_QUEST_TIP: &str =
+    "Your Quest has an older Echo VR without EVR-Runtime: put the current one on";
+
 fn quest_action(d: &mut Dashboard) -> Action {
     let ready = d.quest_conn.status == Some(Status::Ready);
     let installed = ready && d.quest_info.as_ref().is_some_and(|i| i.installed);
@@ -571,6 +581,11 @@ fn quest_action(d: &mut Dashboard) -> Action {
     let busy = d.quest_conn.checking || d.quest_busy || quest_busy.is_some();
     let mut a = Action::new();
     a.line.parts = quest_info(d);
+    if let Some(job) = hero::job_view(d, setup::QUEST_JOB) {
+        a.line.parts = vec![job_state(&job), job.step()];
+        a.job = Some(job);
+        return a;
+    }
     let game = d.quest_game();
     if game.is_running() {
         // Running on the headset, as its API says over the network.
@@ -595,8 +610,8 @@ fn quest_action(d: &mut Dashboard) -> Action {
         return a;
     }
     if known && !installed {
-        (a.label, a.main, a.enabled, a.grey) = ("COMING SOON", Main::Nothing, false, true);
-        a.tip = quest::INSTALL_UNAVAILABLE.into();
+        (a.label, a.main, a.enabled) = ("INSTALL", Main::QuestInstall, !busy);
+        a.tip = "Put Echo VR on your Quest".into();
         a.line.parts = vec!["Not installed on this Quest".into()];
         a.line
             .parts
@@ -610,14 +625,20 @@ fn quest_action(d: &mut Dashboard) -> Action {
         a.enabled = !d.quest_conn.checking && !d.quest_busy;
         a.tip = "Look for your Quest over USB or Wi-Fi".into();
     }
+    a.update_busy = quest_busy;
+    if installed && d.quest_info.as_ref().is_some_and(|i| i.outdated()) {
+        a.update = Update::QuestInstall;
+        (a.update_enabled, a.update_ready) = (!busy, true);
+        a.update_tip = OLD_QUEST_TIP.into();
+        return a;
+    }
     a.update = Update::Quest;
     a.update_enabled = d.launcher_ready() && !busy;
-    a.update_busy = quest_busy;
     a.update_ready = d.launcher_ready();
     a.update_tip = if d.launcher_ready() {
         ready_tip(d, false, 0, true)
     } else {
-        quest::INSTALL_UNAVAILABLE.into()
+        "Your Quest's updates are in the game, under UPDATES".into()
     };
     a
 }
@@ -684,7 +705,7 @@ pub(super) fn quest_info(d: &Dashboard) -> Vec<String> {
 pub(super) fn job_state(job: &JobView) -> String {
     use super::JobKind;
     match job.kind {
-        JobKind::Install => "Installing".into(),
+        JobKind::Install | JobKind::QuestInstall => "Installing".into(),
         JobKind::Reinstall => "Repairing".into(),
         JobKind::Update => "Updating".into(),
         JobKind::Verify => "Checking files".into(),
@@ -766,6 +787,7 @@ fn press_play(d: &mut Dashboard, ctx: &egui::Context, main: Main) {
         }
         Main::QuestConnect => d.check_quest(ctx, true),
         Main::QuestPlay => quest_launch(d, ctx),
+        Main::QuestInstall => d.overlay = Some(setup::Overlay::QuestInstall),
         Main::QuestStop => quest_stop(d, ctx),
         Main::ToInstall => {
             // The Install page opens on the version picked here, with its install's
@@ -837,6 +859,7 @@ fn run_update(d: &mut Dashboard, ctx: &egui::Context, update: Update) {
             }
             d.queue_updates(ctx, plugins.into_iter().chain(launcher).collect());
         }
+        Update::QuestInstall => d.overlay = Some(setup::Overlay::QuestInstall),
         Update::Quest => {
             d.queue_updates(ctx, launcher.into_iter().collect());
         }

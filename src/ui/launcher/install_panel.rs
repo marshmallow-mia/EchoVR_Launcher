@@ -415,7 +415,7 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
             Tone::Dark,
             Some(Icon::Refresh),
             "Check again",
-            !d.quest_conn.checking && !d.quest_busy,
+            !d.quest_conn.checking && !d.quest_busy && d.busy_with(&[super::Res::Quest]).is_none(),
             "Look for your Quest over USB or Wi-Fi",
         )
         .clicked
@@ -438,7 +438,14 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         } else {
             0.0
         };
-        let text_w = right - tx - if logs { lw + dz(12.0) } else { 0.0 };
+        // ...and Repair, for one with EVR-Runtime (an older build has "Update now").
+        let repair = logs && d.quest_info.as_ref().is_some_and(|i| !i.outdated());
+        let rw = if repair {
+            k.button_width("Repair", Some(Icon::Refresh), dz(ACTION_H)) + dz(8.0)
+        } else {
+            0.0
+        };
+        let text_w = right - tx - if logs { lw + rw + dz(12.0) } else { 0.0 };
         let text_h: f32 = k
             .caps_block(&text, 16.0, color, text_w)
             .iter()
@@ -449,6 +456,23 @@ pub(super) fn quest(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
         let ty = ey + (echo_h - text_h) / 2.0;
         k.caps_text(tx, ty, text_w, &text, 16.0, color, 0.0);
         let free = !d.quest_busy && d.busy_with(&[super::Res::Quest]).is_none();
+        if repair
+            && k.button(
+                "quest-repair",
+                right - lw - rw,
+                ey + (echo_h - dz(ACTION_H)) / 2.0,
+                rw - dz(8.0),
+                dz(ACTION_H),
+                Tone::Dark,
+                Some(Icon::Refresh),
+                "Repair",
+                free,
+                "Put Echo VR on your Quest again, with the latest EVR-Runtime. Your settings stay.",
+            )
+            .clicked
+        {
+            d.overlay = Some(super::setup::Overlay::QuestInstall);
+        }
         if logs
             && k.button(
                 "quest-logs",

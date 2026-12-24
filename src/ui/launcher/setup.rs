@@ -26,12 +26,16 @@ pub(super) const ECHOXR_JOB: &str = "echoxr";
 pub(super) const EVENT_JOB: &str = "event-build";
 /// Putting Echo VR into SteamVR's library (or taking it out) on its own.
 pub(super) const LIBRARY_JOB: &str = "steamvr-library";
+/// Putting Echo VR onto the Quest.
+pub(super) const QUEST_JOB: &str = "quest";
 pub(super) const CONSENT_KEY: &str = "admin-consent";
 /// A card over the whole window.
 #[derive(Clone)]
 pub(super) enum Overlay {
     /// Before an install: (PC) how you play, then Install.
     Install(Box<InstallAsk>),
+    /// Before Echo VR goes onto the Quest, or over the one there.
+    QuestInstall,
     /// Your account on the classic lobbies server (`play`: PLAY goes on once it's saved).
     RelayAccount {
         name: String,
@@ -752,6 +756,7 @@ pub(super) fn draw_overlay(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context
     kit.modal("overlay", egui::Order::Foreground, blocked, |k| {
         match &d.overlay {
             Some(Overlay::Install(_)) => install_card(d, k, ctx),
+            Some(Overlay::QuestInstall) => quest_card(d, k, ctx),
             Some(Overlay::RelayAccount { .. }) => relay_account_card(d, k, ctx),
             Some(Overlay::PackServer { .. }) => pack_server_card(d, k),
             Some(Overlay::JoinLobby { .. }) => super::play::lobby_card(d, k, ctx),
@@ -885,6 +890,70 @@ fn card_buttons(
         )
         .clicked;
     (go && !cancel, cancel)
+}
+
+/// What the Quest's card says; `{main}` is the profile it goes into.
+const QUEST_NOTE: &str = "The launcher downloads the original Echo VR and EVR-Runtime, puts them together and installs them into {main} on your Quest. Leave the headset connected until it's done.\n\nLater updates are in the game, under UPDATES.";
+/// ...with Echo VR on the headset already.
+const QUEST_OVER: &str = "If your Quest can't replace the Echo VR it has, that one is taken off first, once. Your settings are kept, but you sign in again in the game.";
+
+/// The card's text for what is on the headset.
+fn quest_note(info: Option<&crate::core::launcher::quest::QuestInfo>) -> String {
+    let main = info.and_then(|i| i.main_profile()).map_or_else(
+        || "the main profile".to_string(),
+        |n| format!("the profile \"{n}\""),
+    );
+    let mut note = QUEST_NOTE.replace("{main}", &main);
+    if info.is_some_and(|i| i.installed) {
+        note.push_str(&format!("\n\n{QUEST_OVER}"));
+    } else if let Some(p) = info.and_then(|i| i.elsewhere()) {
+        note.push_str(&format!(
+            "\n\nEcho VR in the profile \"{}\" is taken off first, with its settings and sign-in.",
+            p.name
+        ));
+    }
+    note
+}
+
+/// Before Echo VR goes onto the Quest: what happens, and to what is there.
+fn quest_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
+    let ready = d.quest_conn.status == Some(crate::core::adb::devices::Status::Ready);
+    let info = d.quest_info.clone();
+    let (verb, doing) = match &info {
+        Some(i) if i.outdated() => ("Update", "Updating"),
+        Some(i) if i.installed => ("Repair", "Repairing"),
+        _ => ("Install", "Installing"),
+    };
+    let note = quest_note(info.as_ref());
+    let w = dz(900.0);
+    let h = dz(46.0 + 60.0 + 24.0) + text_height(k, &note, w - dz(60.0)) + BTN_H;
+    let (x, y, cw, bottom) = card(k, w, h, &format!("{verb} Echo VR on your Quest"));
+    k.caps_text(x, y, cw, &note, 17.0, design::BODY, dz(PARA));
+    let busy = d.busy_with(&[Res::Quest]);
+    let free = busy.is_none() && !d.quest_busy && !d.quest_conn.checking;
+    let tip = match &busy {
+        Some(b) => b.as_str(),
+        None if !ready => "Connect your Quest first",
+        None => "",
+    };
+    let (go, cancel) = card_buttons(k, "quest", x + cw, bottom - BTN_H, verb, ready && free, tip);
+    if cancel || go {
+        d.overlay = None;
+    }
+    if go {
+        d.start_job(
+            ctx,
+            JobKind::QuestInstall,
+            QUEST_JOB,
+            vec![Res::Quest],
+            &format!("{doing} Echo VR on your Quest"),
+            "Preparing download...",
+            |cancel, on| match crate::core::launcher::quest::install(cancel, on) {
+                Ok(done) => JobResult::QuestReady(done),
+                Err(e) => super::versions::job_err(e, "Couldn't install Echo VR on your Quest"),
+            },
+        );
+    }
 }
 
 /// Before an install: how you play and where it goes (PC). Prefilled with your last answers.
