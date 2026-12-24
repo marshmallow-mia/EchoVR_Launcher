@@ -70,7 +70,7 @@ names a file the CDN doesn't have yet. Debug builds take `ECHOVR_CDN=<url>` (a t
 standing in for the CDN) or `ECHOVR_CDN=off`.
 
 **The plain copy.** cdn.echovr.de also serves every file at its plain path
-(`https://cdn.echovr.de/updates-nevr/BugSplat64.dll`), for links and for 0.11.18, which asks
+(`https://cdn.echovr.de/updates/update.manifest`), for links and for 0.11.18, which asks
 for those (and checks them). Right after a file changes, its plain path can serve the whole
 previous file for a minute or two, until bunny-sync's upload and purge; never a mixed one
 (large-file slicing is off on the pull zone), and `echo-cdn-check` on bunny.echo fetches
@@ -80,7 +80,7 @@ every changed file from the CDN and purges again when it isn't right. Launchers 
 ## Going back to the version before an update
 
 Settings → **Go back** lists every part that can go back: the launcher, each version's
-game update (nEVR and the rest of the update), each mod and content pack, each plugin.
+game update, each mod and content pack, each plugin.
 Right after an update the launcher goes back to what it kept (no download); otherwise it
 takes the version before from release.echovr.de's history (below), so a player who
 installed after the update can go back too, and pressing Go back again steps one more
@@ -88,8 +88,8 @@ version back. Each update keeps what it replaced, one step back:
 
 | Part | Kept in |
 | --- | --- |
-| Game update | `<game>/_local/previous-update/` (`previous.json` + `files/`); nEVR 6.0 on in the version's folder, `<data>/nevr/<id>/previous-update/` |
-| Mod | `<game>/_local/previous-mods/<file>/`; nEVR 6.0 on `<data>/nevr/<id>/previous-mods/<file>/` |
+| Game update | `<game>/_local/previous-update/` (`previous.json` + `files/`) |
+| Mod | `<game>/_local/previous-mods/<file>/` |
 | Plugin | `<plugins folder>/.<id>.previous/` |
 | Launcher | the release on the download servers (`launcher_previous` in launcher.json) |
 | Anything, without a kept copy | release.echovr.de's history and store (0.11.19) |
@@ -106,7 +106,7 @@ plugin had, oldest first; their files stay in the store:
 
 ```json
 {"schema": 1,
- "updates": {"updates-nevr/update.manifest": [{"sha": "<manifest sha256>", "at": "2026-10-11T17:45:44+00:00", "title": "nEVR runtime 4.1.0"}]},
+ "updates": {"updates/update.manifest": [{"sha": "<manifest sha256>", "at": "2026-10-11T17:45:44+00:00", "title": "…"}]},
  "mods":    {"<id>": [{"...the catalogue entry...": "", "at": "..."}]},
  "plugins": {"<id>": [{"...the catalogue entry...": "", "at": "..."}]}}
 ```
@@ -170,5 +170,5 @@ was applied from: main's manifest plus the channel's overlays, as the launcher h
 
 Launchers before 0.11.18 don't read it; 0.11.18 reaches only players with a kept copy;
 since 0.11.19 everyone with a version in the history. For the older launchers, publish the
-old files again (the old manifest lines in `updates-nevr/`, the old entry in a catalogue):
+old files again (the old manifest lines in `updates/`, the old entry in a catalogue):
 they take that as an update.

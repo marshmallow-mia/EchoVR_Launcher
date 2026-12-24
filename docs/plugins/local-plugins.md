@@ -1,41 +1,29 @@
 # Writing a plugin and loading it from your PC
 
-A plugin is a 64-bit Windows DLL that runs inside Echo VR. The mod loader, nEVR runtime
-(the game's `BugSplat64.dll`, with `nevr-runtime.dll` from 5.8.1 on), loads it when the game starts and calls the functions it
-exports. On Linux the same DLL runs under Proton.
+A plugin is a 64-bit Windows DLL that runs inside Echo VR. EchoLoader 2 (the game's
+`BugSplat64.dll`) loads it when the game starts and calls the functions it exports. On Linux the
+same DLL runs under Proton. The interface is the one nEVR runtime had, so its plugins still load.
 
-This guide covers plugins you build yourself and load from your own PC: how nEVR loads
-a plugin, a minimal one, how to build it, and how to load it with the launcher.
+EVR-Runtime has plugins of its own kind, which export `EvrPluginStart` and live in
+`bin\win10\plugins\local\`. They aren't covered here; see
+[EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime).
+
+This guide covers plugins you build yourself and load from your own PC: how
+EchoLoader 2 loads a plugin, a minimal one, how to build it, and how to load it with the launcher.
 
 > A plugin has the same rights as the game and as you: it can read and change anything
 > the game can, and anything your user account can. Load only DLLs you built yourself or
 > got from people you trust.
 
-## 1. How nEVR loads a plugin
+## 1. How EchoLoader 2 loads a plugin
 
-- **Where:** nEVR 6.0 and newer load plugins only from `%LOCALAPPDATA%\nevr\echovr\plugins\`
-  (on Linux inside the game's Wine prefix). The launcher keeps each version's plugins in a
-  folder of its own, `%LOCALAPPDATA%\EchoVR_Launcher\nevr\<version>\plugins\`, and puts
-  them there before every start. Older nEVR versions load them from the game's
-  `bin\win10\plugins\` folder, next to `echovr.exe`. nEVR loads only the ones its config
-  names. It never loads every DLL in the folder.
-- **The config:** the launcher writes it before every start: on nEVR 6.0 and newer
-  `%LOCALAPPDATA%\nevr\echovr\config.yaml`, from its own copy in the version's folder
-  (`...\EchoVR_Launcher\nevr\<version>\config.yaml`); before, `ready-at-dawn-echo-arena\_local\config.yaml`. Each entry under `plugins:` has these fields:
-
-  | Field | Meaning |
-  |---|---|
-  | `name` | Required. |
-  | `file` | Defaults to `<name>.dll`. |
-  | `enabled` | Defaults to `true`. |
-  | `required` | |
-  | `args` | Options for the plugin. |
-
-- **Load order:** nEVR loads every listed DLL first, then calls each plugin's init.
-  Plugins that declare no capabilities come first, plugins with their own detours last.
-  Within one group, the config's order is kept.
-- **When a plugin fails:** a missing `NvrPluginGetInfo`, or an init that returns
-  non-zero, unloads that plugin, and nEVR logs why. Any other plugin still loads.
+- **Where:** a version's plugins are in the game's `bin\win10\plugins\`. Before every start the
+  launcher copies the ones that are on into `plugins-active\`, with the files of the same name
+  (`MyPlugin.ini`) and settings files. EchoLoader 2 loads every DLL in there. Never put anything
+  into `plugins-active\` yourself: the launcher removes it.
+- **When:** at the game's entry point, before Echo VR runs its own code. It loads every DLL first,
+  then calls each plugin's init.
+- **When a plugin fails:** the log says why, and any other plugin still loads.
 
 ### The exports
 
@@ -46,7 +34,7 @@ All exports are `extern "C"` and x64. Only `NvrPluginGetInfo` is required.
 | `NvrPluginInfo NvrPluginGetInfo(void)` | at load | Name, description and version. The strings must stay valid while the game runs (string literals or static storage). A NULL name fails the load. |
 | `uint32_t NvrPluginGetApiVersion(void)` | at load | The `NEVR_PLUGIN_API_VERSION` you built against (5). Without it the plugin counts as version 1. |
 | `uint32_t NvrPluginGetCapabilities(void)` | at load | What the plugin does, as `NEVR_PLUGIN_CAP_*` bits (see below). |
-| `int NvrPluginInitEx(const NvrGameContext* ctx, const char* args_json)` | once, after every plugin is loaded | Set up here. Return 0 on success; anything else unloads the plugin. `args_json` is described under "Options". |
+| `int NvrPluginInitEx(const NvrGameContext* ctx, const char* args_json)` | once, after every plugin is loaded | Set up here. Return 0 on success. `args_json` is described under "Options". |
 | `int NvrPluginInit(const NvrGameContext* ctx)` | once, if there is no `InitEx` | The same without options (an older interface). Export both for older hosts. |
 | `void NvrPluginOnFrame(const NvrGameContext* ctx)` | every game frame | Runs on the game's thread: keep it short. |
 | `void NvrPluginOnGameStateChange(const NvrGameContext* ctx, uint32_t old_state, uint32_t new_state)` | when the game's state changes | `ctx->net_game` is set from here on. |
@@ -63,13 +51,12 @@ All exports are `extern "C"` and x64. Only `NvrPluginGetInfo` is required.
 | `ctx_size` | The struct's size as the host sees it. |
 | `get_plugin_count()` / `get_plugin_info(i)` | The other loaded plugins. |
 
-nEVR gives a plugin nothing else. There is no logging, hooking or address API. A plugin
+The loader gives a plugin nothing else. There is no logging, hooking or address API. A plugin
 brings what it needs itself, for example MinHook for detours.
 
 ### Capabilities
 
-Declare honestly what your plugin does. nEVR orders plugins by these bits, and the
-launcher shows them.
+Declare honestly what your plugin does: EchoLoader 2 writes these bits to its log.
 
 | Bit | Meaning |
 |---|---|
@@ -78,12 +65,12 @@ launcher shows them.
 | `NEVR_PLUGIN_CAP_ALTERS_GAMEPLAY` | Physics, weapons, movement. |
 | `NEVR_PLUGIN_CAP_ALTERS_RULES` | Match rules, scoring, the game mode. |
 | `NEVR_PLUGIN_CAP_NETWORK` | Opens sockets or talks to a service. |
-| `NEVR_PLUGIN_CAP_HOOKS_ENGINE` | Installs its own detours. Your MinHook doesn't share the host's hook table. Never hook a function nEVR hooks itself: nEVR checks after every init, and on a server that check ends the game. |
+| `NEVR_PLUGIN_CAP_HOOKS_ENGINE` | Installs its own detours. Two plugins that hook the same function can break each other. |
 
 ### Options (`args`)
 
-The options a plugin gets come from the `args:` of its config entry, which the launcher's
-**Options** editor writes. They arrive in `NvrPluginInitEx` as a flat JSON object whose
+The options a plugin gets are the ones set with the launcher's **Options** editor, which go into
+`echoloader.local.json`. They arrive in `NvrPluginInitEx` as a flat JSON object whose
 values are all strings. Nested keys are joined with dots, and lists with commas:
 
 ```json
@@ -92,7 +79,7 @@ values are all strings. Nested keys are joined with dots, and lists with commas:
 
 With no options the string is `"{}"`; it is never null. A plugin that exports only
 `NvrPluginInit` doesn't get them. The launcher doesn't accept `${...}` in an option,
-because nEVR would read it as an environment variable.
+because the loader would read it as an environment variable.
 
 To give players real controls instead of free key and value fields (switches, sliders,
 choices, with labels, help and ranges), ship a description beside your DLL:
@@ -108,19 +95,14 @@ write a settings file of your own that you re-read while the game runs. See
 
 ### Logging
 
-nEVR logs the load and init of every plugin, as `[NEVR.PLUGIN]` lines, to:
+EchoLoader 2 logs the load and init of every plugin to `bin\win10\plugin_logs\`:
 
-- `%LOCALAPPDATA%\EchoVR\logs\nevr-<time>.jsonl`
-- `bin\win10\logs\nevr-boot.jsonl`
-
-The launcher reads these after each start and shows a state per plugin:
-
-| State | Meaning |
-|---|---|
-| Loaded | Loaded and initialised. |
-| Failed | The load failed, with nEVR's reason. |
-| Skipped | Skipped. |
-| Next start | Not started yet since it was added. |
+```text
+Plugin hello.dll (scan)
+  -> loaded hello 1.0.0 (API v5, caps 0x1) …\plugins-active\hello.dll
+Init hello: NvrPluginInitEx({})
+=== 3 of 3 plugin(s) loaded ===
+```
 
 For your own log, follow what the other plugins do: write it to
 `bin\win10\plugin_logs\<your name>\<your name>.log`. The **Logs** button on the Mods page
@@ -128,8 +110,8 @@ opens that folder, and **Upload logs** in the launcher's Settings sends it along
 
 ## 2. A minimal plugin
 
-`hello.cpp`. Take `nevr_plugin_interface.h` (API version 5) from the nEVR runtime
-(`src/extension/plugin_interface.h`) or from one of the plugins that use it.
+`hello.cpp`. Take `nevr_plugin_interface.h` (API version 5) from one of the plugins that use it,
+for example [NvrGpuRating](https://github.com/marshmallow-mia/NvrGpuRating).
 
 ```cpp
 #include <windows.h>
@@ -160,7 +142,7 @@ int NvrPluginInitEx(const NvrGameContext* ctx, const char* args_json) {
         fprintf(g_log, "hello: game at %p, options %s\n", (void*)ctx->base_addr, args_json);
         fflush(g_log);
     }
-    return 0;  // anything else: nEVR unloads the plugin
+    return 0;  // anything else: the init failed
 }
 
 int NvrPluginInit(const NvrGameContext* ctx) { return NvrPluginInitEx(ctx, "{}"); }
@@ -199,9 +181,8 @@ EXPORTS
 
 ## 3. Building it
 
-The plugin has to be a 64-bit DLL that needs nothing beside it. nEVR loads plugins with
-a restricted DLL search path, so a DLL that needs `libstdc++-6.dll` or the Visual C++
-runtime from somewhere else fails to load. Link everything statically.
+The plugin has to be a 64-bit DLL that needs nothing beside it: a DLL that needs `libstdc++-6.dll` or the Visual C++
+runtime from somewhere else can fail to load. Link everything statically.
 
 ### With MinGW-w64 (from Linux, macOS or Windows)
 
@@ -243,8 +224,8 @@ Build an x64 DLL with the static runtime (`/MT`, in CMake
 
 ### Check before you load it
 
-The launcher doesn't look inside a DLL when you add it. If something is wrong, you only
-see it after a start, as **Failed** with nEVR's reason. Check beforehand that the exports
+The launcher doesn't check a DLL for you. If something is wrong, you only
+see it after a start, in the loader's log. Check beforehand that the exports
 are there and that the DLL needs nothing beyond Windows' own DLLs:
 
 ```sh
@@ -257,60 +238,41 @@ The launcher loads only verified plugins: those from the community update and th
 from its plugin catalogue. A plugin from your PC isn't verified, so its loading is off
 until you turn it on.
 
-1. **Turn on local plugins for the version you test with.** Open that version's loader
-   config: on nEVR 6.0 and newer the launcher's copy,
-   `%LOCALAPPDATA%\EchoVR_Launcher\nevr\<version>\config.yaml`; before,
-   `<install folder>\ready-at-dawn-echo-arena\_local\config.yaml` (find the install folder
-   with **Install → Manage → Open folder**). The file is there after the version's first
-   start with mods. Add this line at the top, without spaces in front:
+1. **Turn on local plugins for the version you test with:** tick **Local plugins** on the Mods
+   page. It applies to that version only.
 
-   ```yaml
-   x-local-plugins: true
-   ```
-
-   The launcher rewrites this file before every start but keeps that line, and nEVR
-   ignores it. It applies to that version only. To turn it off again, delete the line or
-   set it to `false`.
-
-2. **Add the DLL:** **Mods → Installed mods → Add DLL**. Confirm, then pick your DLL. The
-   launcher copies it into the version's `plugins` folder and notes its checksum. The
-   plugin is listed with the tag **Your DLL** and is on.
+2. **Add the DLL:** **Mods folder** on the Mods page opens the version's `plugins` folder. Copy
+   your DLL into it. The plugin is listed with the tag **Unverified** and is on.
 
 3. **Options:** if your plugin reads options, set them with **Options** in its row. They
    reach `NvrPluginInitEx` as described above. With a `MyPlugin.plugin.json` beside the
    DLL the row has **Settings** instead ([settings.md](settings.md)).
 
-4. **Start the game with PLAY**, then look at the Mods page: your plugin's state
-   (Loaded, Failed with the reason) is there. **Logs** opens the plugins' log folder.
+4. **Start the game with PLAY**, then open **Logs** on the Mods page: the loader's log says
+   whether your plugin loaded.
 
-5. **After rebuilding:** add the new DLL again with **Add DLL**. It replaces the old one,
-   with its new checksum. Copying it over the old file by hand doesn't work: the launcher
-   sees that the file no longer has the checksum it noted and leaves it out at the next
-   start.
+5. **After rebuilding:** close Echo VR and copy the new DLL over the old one.
 
-6. **Removing it:** **Remove** in its row deletes the file from the plugins folder.
+6. **Removing it:** delete the DLL from the `plugins` folder.
 
 ### What the launcher does with unverified plugins
 
-| | Local plugins off (the default) | `x-local-plugins: true` |
+| | **Local plugins** off (the default) | **Local plugins** on |
 |---|---|---|
-| **Add DLL** | Greyed out | Adds the DLL |
-| A plugin from your PC (**Your DLL**) | Listed as **Not loaded**, not in nEVR's config | Loads, if its file still has the checksum it had when added |
+| A plugin an older launcher added (**Your DLL**) | Listed as **Not loaded** | Loads, if its file still has the checksum it had when added |
 | A DLL put into `plugins` by hand | Listed as **Unverified**, **Not loaded** | Loads |
 | Plugins from the community update and the catalogue | Load | Load |
 
-**Start without mods** on the Mods page turns off everything except what the game needs,
+Unticking **Mods on** on the Mods page turns off everything except what the game needs,
 your plugins included.
 
 ## 5. When it doesn't load
 
 | What you see | Why, and what to do |
 |---|---|
-| Add DLL is greyed out | Local plugins are off for this version: see step 1. |
 | **Not loaded** | The plugin isn't verified and local plugins are off: see step 1. |
-| **Next start** | The game hasn't started since the plugin was added. |
-| **Failed**, "missing NvrPluginGetInfo export" | The export isn't there or has a C++ name: use `extern "C"` and the `.def` file. |
-| **Failed**, the DLL can't be loaded | It needs a DLL that isn't there (the C++ runtime): link statically. Or it's 32-bit: build x64. |
-| **Failed**, init returned non-zero | Your `NvrPluginInitEx` returned something other than 0: look in your own log. |
-| Left out, "changed since it was added" (launcher log) | The file was replaced by hand: add it again with **Add DLL**. |
-| No plugin loads at all | The loader config can't be read (for example, an unset `${...}` variable) and nEVR ignores the whole file: let the launcher write it again by starting from the launcher. |
+| "no metadata (NvrPluginGetInfo)" in the log | The export isn't there or has a C++ name: use `extern "C"` and the `.def` file. |
+| The log says the DLL can't be loaded | It needs a DLL that isn't there (the C++ runtime): link statically. Or it's 32-bit: build x64. |
+| The log says the init failed | Your `NvrPluginInitEx` returned something other than 0: look in your own log. |
+| "Its file changed since it was installed" | A plugin the launcher installed was replaced by hand: **Reinstall**, or remove it and copy yours in. |
+| No plugin loads at all | **Mods on** is unticked, or another program replaced `BugSplat64.dll`: start with PLAY, which puts EchoLoader 2 back. |

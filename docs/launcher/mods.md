@@ -1,52 +1,39 @@
 # Mods in the launcher
 
-The live PC build's plugins are loaded by
-[nEVR runtime](https://github.com/EchoTools/nevr-runtime), which is the game's crash
-reporter, `bin/win10/BugSplat64.dll`, so it loads on every start path (from 5.8.1 on that
-file is nEVR's host, which loads its signed runtime `nevr-runtime.dll` beside it). Besides loading
-plugins it points the game at EchoVRCE, signs it in with Discord, and brings friends and
-parties into the game. This page covers what the launcher does with it
-(`src/core/launcher/nevr.rs`, `src/core/launcher/mods.rs`, the Mods page
-`src/ui/launcher/mods.rs`).
+Two loaders work side by side in the live PC build's `bin/win10`:
 
-## Who writes what
+- **EVR-Runtime** ([echo-vrce/EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime)), as
+  `hid.dll`: the in-game features. The launcher puts it in once, then it updates itself.
+- **EchoLoader 2**, as the game's crash reporter `BugSplat64.dll`: loads the mods of the Mods
+  page.
 
-The community update (`https://release.echovr.de/updates-nevr/update.manifest`: the one with nEVR, which every install and update gets; the old installer's channel without it is `updates/` on files.echovr.de) owns
-`BugSplat64.dll`, the plugins it ships and `asset_patches/manifest.json`: Update and Repair
-put them back, Verify reports any change.
+Until 0.13 nEVR runtime did both. This page covers what the launcher does
+(`src/core/launcher/evr_runtime.rs`, `src/core/launcher/mods.rs`, `src/core/launcher/relay.rs`,
+the Mods page `src/ui/launcher/mods.rs`).
 
-**nEVR from its own releases.** The update (main's manifest or a channel's overlay) may
-name a release of nEVR per platform, a header line the launcher before 0.12.5 ignores, or
-one of nEVR's channels (from 0.13.0-alpha.6 on; earlier launchers ignore that line):
+## EVR-Runtime
 
-```text
-# nEVR windows: 5.10.0
-# nEVR linux:   beta
-```
+Before a start (`core::launcher::ready`) the launcher puts the base runtime into a version that
+has none: `evr-runtime-pc.zip` from EVR-Runtime's latest GitHub release, checked against the
+`evr-runtime-pc.zip.sha256` published beside it. In `bin/win10` that is:
 
-Where it names one for the launcher's platform (`linux` for the Proton install), Update,
-Repair and Verify take nEVR's files from that release instead of the manifest's
-`BugSplat64.dll` line (`src/core/nevr_release.rs`): nEVR's signed release manifest at
-`https://evr.echo.taxi/nevr-runtime/manifest.json` and its minisign signature, checked as
-nevr-runtime's `docs/reference/verifying-a-release.md` says (hashed signature by a pinned
-key that isn't revoked, `schema_version` and `product`, `manifest_version` never going
-down, not expired, then stored with `state.json` in the launcher's data folder
-`nevr-releases/`), then the release's Windows zip from the manifest's own folder (its size
-and sha256, every entry listed and nothing else). `BugSplat64.dll` and `nevr-runtime.dll`
-come out of it; the rest of the update stays ours. Anything that doesn't pass changes
-nothing and says which check failed. So nEVR releases what may be installed, and the
-update line says which one players get: a new release reaches nobody until it is named
-there. The manifest lists only the releases of its channels (their latest), so a line with
-a version must name one it still lists (a refusal says which it has), and a channel's line
-(`beta`) is the release that channel has when the update is read: that version also goes
-into what an update check compares, so a new release there shows up as an update. `none` (or no line) keeps the manifest's own `BugSplat64.dll`; a channel's overlay
-replaces main's line. `ECHOVR_NEVR_RELEASES` points the launcher at a mirror of that folder
-(only what nEVR's keys signed passes there too).
+| File | What it is |
+|---|---|
+| `hid.dll` | the runtime's loader. Another program's `hid.dll` is never overwritten: the Mods page offers to replace it, which keeps it as `hid.dll.replaced` |
+| `plugins/versions/<version>/` | the runtime itself |
+| `plugins/state.json` | which version is used |
+| `plugins/config.json` | `channel` and `feed` (Beta), `dev` (local plugins); the rest of the file stays |
 
-An update places nEVR's two files as a pair: both are downloaded and checked first, then
-the runtime goes in before the host, and Undo update puts both back.
+Once a runtime is in place the launcher never replaces it: it updates itself from the game's
+UPDATES menu. Only a version picked on the Mods page is installed over it. When the download
+fails, the game starts without it.
 
-### Echo VR on the Quest
+**Its own plugins.** EVR-Runtime loads DLLs written for it (they export `EvrPluginStart`) from
+`plugins/local/`, and only in its dev mode. **Local plugins** on the Mods page turns that on and
+off; a plugin switched off waits in `plugins/local/disabled/`. Such DLLs found in `plugins/` are
+moved there, the ones that were off as switched off.
+
+## Echo VR on the Quest
 
 The app is made on the player's PC, for their headset (`src/core/launcher/quest.rs`,
 `src/core/apk/`). Nothing is installed that doesn't match its checksum:
@@ -84,231 +71,84 @@ app from `echostore.apk` and `evr-runtime-quest.zip` in that folder, and
 `ECHOVR_TEST_QUEST_ADB=<address>:5555 cargo test installs_on_a_headset -- --ignored
 --nocapture` installs on a headset (with `ECHOVR_TEST_QUEST_DO=info` it only looks).
 
-**nEVR's root.** From nevr-runtime #1104 on (ADR 0012 there), the host loads its runtime
-only from nEVR's root, `%LOCALAPPDATA%\nevr\echovr` (the Wine prefix's on Linux), never from
-beside itself: what install.ps1 does once, the launcher does without scripts. It tells such
-a host by its own name for an overridden root (`nevr_root_override`, which older hosts
-don't carry: 5.8.1 to 5.16 still load the runtime from beside them). The root holds one
-runtime for every Echo VR on the computer, and the launcher keeps several versions, so:
+## Who writes what
 
-- an update to such a host places the runtime in the version's own copy for the root
-  (from nEVR 6.0 on in the version's folder in the launcher's, [below](#the-new-layout-nevr-60-on);
-  before, `bin/win10/nevr-root/nevr-runtime.dll`), and moves an old `nevr-runtime.dll` beside the exe
-  aside (into what Undo update puts back; without that, as install.ps1 does,
-  `nevr-runtime.dll.legacy-<time>`);
-- before every start (PLAY, `--play`), and for the selected version whenever its folder is
-  kept ready, that copy goes into the root when it differs (a copy, then a rename). A
-  runtime the launcher didn't put there (nEVR's installer) is set aside as
-  `nevr-runtime.dll.original-<time>`, never replaced; `nevr-root.json` in the launcher's
-  data folder notes what it put there. While Echo VR runs with another runtime, a start of
-  a version with another one is refused (the file is in use); uninstalling the versions
-  takes the launcher's runtime out of the root again. Like install.ps1, the launcher notes
-  the install in the root's `installer\nevr-install.txt` (nEVR's record: `key=value` lines),
-  with `owner=launcher`, so nEVR's own scripts leave it alone; a record of nEVR's installer
-  there goes to `installer\aside\nevr-install.txt.launcher-<time>` first;
-- the Mods card, Verify and Repair look at the copy for the root; the host and its runtime
-  match by their whole build identity (a development build's version isn't X.Y.Z).
-
-From 5.13 on nEVR keeps its sign-in (`.credentials.json`, which wins over `_local`'s, and
-which it moves there once) and its logs (`logs\`) in the root too: the launcher writes the
-game's sign-in to both places, and reads, follows and uploads logs from both folders. A
-version whose runtime predates that (it doesn't carry the move's `MOVED-TO-NEVR-ROOT.txt`)
-reads only `_local`, so the root's sign-in doesn't count for it: going back to 5.10 after
-5.13's move gets that version a sign-in of its own again. Each
-Server host server runs with its own `LOCALAPPDATA` (Windows) or prefix (Linux), so it has a
-root of its own: the runtime and its sign-in go there before it starts.
-
-From nevr-runtime #1250 on (6.0.0) the runtime loads plugins only from the root's
-`plugins\`, and its first run moves the files in `bin/win10/plugins` there. Before every
-start of a version whose runtime carries that change (its message for a run without
-`LOCALAPPDATA` ends in `never from the game folder`), the launcher makes the root's
-`plugins\` hold the version's plugins (where the Mods page keeps them: the version's folder in the launcher's, below)
-(subfolders too, a copy then a rename each), so the runtime finds every one there and moves
-nothing. Files it put there for another version that this one lacks go; a file of the same
-name it didn't put there is set aside as `<name>.original-<time>`; anything else is left
-alone (nEVR loads only the plugins `config.yaml` lists). `nevr-root.json` notes them, and
-uninstalling takes them away. A Server host server gets the version's plugins into its own
-root the same way. The version's content packs (`bin/win10/content`) go into the root's
-`content\` by the same rules, as NvrContentOverlay 1.1.0 on reads a pack from `content\`
-beside the `plugins\` folder it loaded from; the folders a pack leaves empty go with it.
-
-### The new layout (nEVR 6.0 on)
-
-nEVR's own layout puts only its host, `BugSplat64.dll`, into the game folder
-(launcher-install-root.md in nevr-runtime). A version whose runtime loads plugins only from the
-root (6.0 on) keeps everything else of the launcher's in a folder of its own in the launcher's
-data folder, `nevr\<version id>\` (on Windows `%LOCALAPPDATA%\EchoVR_Launcher\nevr\<id>\`):
-
-| In it | Before, in the game folder |
-|---|---|
-| `nevr-runtime.dll`: the runtime that goes into nEVR's root before each start | `bin/win10/nevr-root/nevr-runtime.dll` |
-| `plugins\`: the version's mods, their sidecars and settings files, EchoXR Hands | `bin/win10/plugins` |
-| `launcher-mods.json`, `launcher-shipped.json`, `launcher-left-out.json`, `quarantine\`, `previous-mods\` | `_local` |
-| `config.yaml`: the launcher's copy, whose keys are set in nEVR's root's before each start (with `config.yaml.launcher.json`) | `_local/config.yaml` |
-| `previous-update\`: what the last update replaced (Undo update) | `_local/previous-update` |
-| a host step's folders | `_local/<folder>` |
-| `structure.json`: which game folder it is for | |
-
-A version moves once and for good: at the launcher's start, before a start of it, after an
-update that brings nEVR 6.0, and before a Server host server of it starts (never while Echo VR
-runs: the next time then). Its files move (a copy, then the delete, across drives); what nothing
-reads any more goes to `archived\<id>\<date>\` in the launcher's data folder, at its path in the
-game folder, never deleted: the launcher's `config.yaml` files and their `.old` copies, a runtime
-left beside the exe (`nevr-runtime.dll`, `.legacy-<time>`), the folder of the old copy for the
-root, unfinished downloads, the game's sign-in in `_local` (nEVR 6.0 keeps it in its root; when
-the root has none yet it gets this one first) and the last update's Undo. **There is no way back
-across the move:** an older nEVR loads its plugins from beside the exe, so an update or Undo that
-would bring one is refused and changes nothing. A move cut short goes on at the next one.
-
-What stays in the game folder is what the game, nEVR or a plugin reads there: the host, the
-game's own `_local/config.json`, `log_filter_config.json` (nEVR reads it beside the exe),
-`asset_patches/` (NvrAssetPatches), the content packs, and the logs the game and the plugins
-write (`_local/r14logs`, `plugin_logs`, nEVR's `logs/nevr-boot.jsonl`). Event builds and
-versions on an older nEVR keep the layout below. Uninstalling a version removes its folder.
-
-**A test channel.** To try a community update before it goes live, point the launcher at
-another manifest: `"update_manifest": "https://release.echovr.de/updates-nevr-test/update.manifest"`
-in `launcher.json` (in the launcher's data folder), or the environment variable
-`ECHOVR_UPDATE_MANIFEST` with the same URL, which comes first. Only
-`https://release.echovr.de/updates-*/update.manifest` or the same on files.echovr.de is
-taken; anything else is ignored and logged. Update, Check for updates and Verify then use it
-for the live PC version, and Settings says so ("updates from the test channel …", with
-**Back to the live channel** for the `launcher.json` one). Back on the live channel, the next
-update or Verify puts the live files back.
-
-The launcher never edits the community update's files. It writes (on the new layout the
-`_local` files and `plugins/` are in the version's folder, [above](#the-new-layout-nevr-60-on)):
+The community update owns the plugins it ships and `asset_patches/manifest.json`: Update and
+Verify put them back. The launcher never edits its files. It writes:
 
 | File | What it holds |
 |---|---|
-| `_local/config.yaml` (the game's `_local`) | nEVR's plugin list, set before every start from the plugins in `bin/win10/plugins` and the launcher's choices (the rest of the file is yours); with mods off only the required plugins (NvrAssetPatches with `required_only`). When a pack that is on has a server of its own, also that server and the account there ([below](#a-packs-own-server)) |
-| `_local/launcher-mods.json` | the choices: "Start without mods" (`enabled`), a plugin on or off and its arguments (`overrides`), the plugins it added (`add`, each with its `sha256`) |
-| `_local/.credentials.json` | the game's own EchoVRCE sign-in (see below); `.credentials.json.echovrce` while a start plays on a pack's own server |
-| `_local/launcher-shipped.json` | the plugins the last community update placed in `plugins/`, by their checksums (0.12.4 on; going back to the update before forgets it) |
+| `bin/win10/BugSplat64.dll`, `echoloader.json` | EchoLoader 2, checked against its pinned SHA-256, and where it finds the plugins (`plugins-active`) |
+| `bin/win10/plugins-active/` | the plugins the next start loads, with their settings files: synced from `plugins/` before every start |
+| `bin/win10/echoloader.local.json` | the plugins' arguments. One without the launcher's mark is the player's and stays |
+| `bin/win10/plugins/<file>.dll` | only the plugins it installed from the catalogue (or, before 0.14, added from disk) |
 | `bin/win10/asset_patches/manifest.local.json` | every asset patch, or one of them, on or off |
-| `bin/win10/plugins/<file>.dll` | only the plugins it installed (from the catalogue) or added (from disk) |
+| `_local/launcher-mods.json` | the choices: mods on (`enabled`), **Local plugins** (`local_plugins`), a plugin on or off and its arguments (`overrides`), the plugins it added (`add`, each with its `sha256`) |
+| `_local/launcher-shipped.json` | the plugins the last community update placed in `plugins/`, by their checksums |
+| `_local/launcher-left-out.json` | what the last start left out, and why |
+| `_local/config.json` | only while a start plays on another server ([below](#a-packs-own-server)) |
 
-Every DLL in `plugins/` is listed (on unless turned off), except EchoRelay's
-`dbgcore.dll`, which the update still ships but nEVR can't load (it has no
-`NvrPluginGetInfo`; nEVR does what it did). An entry the launcher adds carries
+Every DLL in `plugins/` is listed (on unless turned off). An entry the launcher adds carries
 `{"catalog_id": "…", "version": "…"}` for a catalogue mod, `{"local": true}` for a DLL from
-disk. That is what makes it removable: REMOVE deletes only such files, never one the update
-ships. Before every start the launcher checks an added plugin against its `sha256` and
-leaves it out of `config.yaml` when the file changed.
+disk. That is what makes it removable: **Remove** deletes only such files, never one the update
+ships. Before every start the launcher checks an added plugin against its `sha256` and leaves it
+out when the file changed.
 
-**Verified plugins only.** A plugin is verified when it comes from the mods catalogue, or
-its file is one the catalogue names (the community update's), or it is EchoXR Hands'
-(the launcher's own copy, put in before every start). Since 0.12.4 a plugin the update
-ships is checked by its checksum too: once `launcher-shipped.json` notes the update's
-plugins, a file that is neither what the update placed nor the catalogue's version (one
-replaced by hand) is left out like a DLL from disk; a version updated before keeps going by
-the file's name until its next update. Anything else (a DLL added from disk, or one put into
-`plugins/` by hand) is listed as not loaded and left out of `config.yaml`, and Add DLL is off, until the
-version's loader config turns local plugins on: a top-level `x-local-plugins: true` in
-`_local/config.yaml`, which nEVR ignores (it leaves `x-` keys to others) and the launcher
-keeps when it writes the file. Writing a plugin and loading it:
+**Verified plugins only.** A plugin is verified when it comes from the mods catalogue, when its
+file is one the catalogue names (the community update's), or when it is EchoXR Hands' (the
+launcher's own copy, put in before every start). A plugin the update ships is checked by its
+checksum too: a file that is neither what the update placed nor the catalogue's version is left
+out like a DLL from disk. Anything else is listed as not loaded until **Local plugins** is
+ticked for that version. Writing a plugin and loading it:
 [docs/plugins/local-plugins.md](../plugins/local-plugins.md).
 
-**Required plugins.** The catalogue marks plugins the game needs (`"required": true`:
-NvrAssetPatches for the netgun fixes; NvrXmlHttpFix for windowed mode under nEVR 4.0.0, which
-the 4.0.1 update removes, while its entry stays so a 4.0.0 install not yet updated keeps it).
-They can't be turned off, an old "off" choice is ignored and dropped, and they stay in
-`config.yaml` with mods off. Inside NvrAssetPatches the update's
-`asset_patches/manifest.json` marks patches `required` (the `netgun_*` ones): the plugin
-loads them whatever `manifest.local.json` says, and the page shows them locked.
+**Required plugins.** The catalogue marks plugins the game needs (`"required": true`). They are
+installed before a start when they are missing, can't be turned off, and load with mods off too.
+Inside NvrAssetPatches the update's `asset_patches/manifest.json` marks patches `required` (the
+`netgun_*` ones): the plugin loads them whatever `manifest.local.json` says, and the page shows
+them locked.
 
-**Arguments.** A plugin's defaults are the catalogue's `args` for its file, written into
-`config.yaml` unless you changed them. A plugin with a description (the catalogue's
-`settings`, or `<Stem>.plugin.json` beside it) shows its settings in a sheet instead, see
-[../plugins/settings.md](../plugins/settings.md). The Options editor resets one argument (or takes
-out one that isn't a default) and has "Reset to default" for all of them. The launcher keeps
-the last catalogue it fetched (`mods.json` in its data folder) to use offline before a
-start.
+**Arguments.** A plugin's defaults are the catalogue's `args` for its file, unless you changed
+them. A plugin with a description (the catalogue's `settings`, or `<Stem>.plugin.json` beside
+it) shows its settings in a sheet instead, see [../plugins/settings.md](../plugins/settings.md).
+The Options editor resets one argument (or takes out one that isn't a default) and has "Reset to
+default" for all of them. The launcher keeps the last catalogue it fetched (`mods.json` in its
+data folder) to use offline before a start.
 
-**The game's own config.** nEVR doesn't need `_local/config.json`: without one it supplies
-its built-in game config, with friends, parties, presence and matchmaking on, and it takes
-no server from a `config.json` anyway (a plugin's server goes into `config.yaml`). So
-before a start with nEVR the launcher keeps any `config.json` in a `_local` nEVR looks in as
-`config.json.old` (`.old.2`, … when that is taken; one an older launcher kept as
-`config.json.pre-nevr` becomes `.old` too), and says so once. A start without nEVR puts it
-back first. The `config.json` the launcher writes for an EchoRelay server stays: it goes
-with EchoRelay's other files when nEVR is back.
+Mods are for the live build only: event builds load EchoRelay's patch with the same EchoLoader 2.
 
-**`config.yaml` is yours.** Before a start the launcher sets only its own keys in it, line
-by line, and leaves every other line as it is (comments, order, keys it doesn't know):
+**A test channel.** To try a community update before it goes live, point the launcher at another
+manifest: `"update_manifest": "https://release.echovr.de/updates-test/update.manifest"` in
+`launcher.json` (in the launcher's data folder), or the environment variable
+`ECHOVR_UPDATE_MANIFEST` with the same URL, which comes first. Only
+`https://release.echovr.de/updates-*/update.manifest` or the same on files.echovr.de is taken,
+and never an `updates-nevr` one; anything else is ignored and logged. Update, Check for updates
+and Verify then use it for the live PC version, and Settings says so, with **Back to the live
+channel** for the `launcher.json` one. Back on the live channel, the next update or Verify puts
+the live files back.
 
-- `plugins:`, from the Mods page;
-- while a start plays on another server than EchoVRCE: `services.socket_uri`,
-  `identity.discord_id` and `auth.http_uri`, `auth.password`, `auth.server_key`.
+## Coming from nEVR
 
-`config.yaml.launcher.json` beside it notes what the launcher set. A key it no longer
-needs goes only while it still holds the launcher's value, and the value you had there
-before comes back (your own server after a pack's). A value you changed stays yours. The
-file starts with the line `# The Echo VR launcher sets plugins here …`.
+The first start of launcher 0.14 takes nEVR out of every installed version, once
+(`mods::purge_nevr`):
 
-Launchers up to 0.13 wrote the whole file (it started with `# Written by the Echo VR
-launcher`) and kept one of your own as `config.yaml.old`. Such a file is started again:
-from the newest `.old` beside it, with its local plugins' switch, and the launcher's keys
-set in it. A game server of your own gets a setup in a folder of its own, which this
-leaves alone: see [the plugins' `host` step](../plugins/pages.md#a-game-servers-setup).
+- its files go: the host in `BugSplat64.dll`, `nevr-runtime.dll` and its copies, its sign-in, and
+  what the launcher had put into `%LOCALAPPDATA%\nevr\echovr`;
+- mods and choices kept in the launcher's `nevr/<id>/` folder come back into the version;
+- its `config.yaml` is kept as `config.nevr.yaml`, since what is written there is the player's;
+- a `_local/config.json` nEVR had set aside is put back;
+- a kept update that would bring nEVR back is dropped.
 
-nEVR looks for `_local/config.yaml` beside the exe, then one and two folders up (the
-game's own `_local`); the first found wins, so one of yours nearer the exe gets the
-launcher's keys too.
-From nevr-runtime #1255 on, nEVR reads `config.yaml` only from its root (or the file
-`-config-file` names) and no longer from `_local`. The launcher tells such a runtime by
-that option's name in it: it still writes the version's `config.yaml` into its `_local`
-(the root is one for every version), and before every start sets the same keys in the
-root's, with the local plugins' switch as that copy has it; the rest of the root's is
-yours. Uninstalling the versions takes the launcher's keys out of the root's again (and
-the file, when nothing else is in it). Its game servers name their `config.yaml` with `-config-file`
-and the game's JSON with `-config` (such a runtime refuses `-config-path`). nEVR refuses to start with a `dbgcore.dll` beside the exe (the old
-loader's place, in any case of its name): PLAY takes it out first, and the update manifest deletes it.
-
-nEVR's host checks the runtime's signature before it loads it. When it refuses it, or the
-file is missing, the game ends with exit code 78; the launcher then says so with the reason
-from the host's own log (`%LOCALAPPDATA%\nevr\echovr\logs\nevr-bootstrap.jsonl`, its newest
-`runtime_load` record) and points to Repair game files. A root host started without the
-launcher finds the runtime the launcher last put into the root (the selected version's). Under Proton (Wine 11.0) the host
-refuses every runtime today: its chain check passes a structure size Wine 11.0 doesn't take
-(fix pending upstream), so Linux stays on a single-file nEVR until a release with the fix is
-named for `linux`.
-
-The page tells the DLL in the slot apart: nEVR (its `[NEVR.BOOT]` log string, version from
-its build identity `NEVR-BUILD <version> <commit>`), nEVR's host with its runtime (the host
-carries only the build identity; the runtime beside it has the log strings and the same
-version, else the card says **Incomplete** and Repair game files puts it back), the game's
-own crash reporter (its checksum), or something else. It
-reads what nEVR loaded and why not from nEVR's newest log
-(`nevr-<time>.jsonl`, the `[NEVR.PLUGIN]` lines: in `%LOCALAPPDATA%\nevr\echovr\logs` from 5.13
-on, `%LOCALAPPDATA%\EchoVR\logs` before). Mods are for
-the live build only: event builds run EchoRelay's patch in the loader's place.
-
-## The game's sign-in
-
-nEVR signs the game in with an EchoVRCE device code, opened in the browser at start, and
-keeps the refresh token in `_local/.credentials.json` (from 5.13 on in its root,
-`%LOCALAPPDATA%\nevr\echovr\.credentials.json`, which wins; the launcher writes both). While the launcher is signed in
-with EchoVRCE it hands every live version with nEVR a sign-in of its own instead: a
-session linked as another device of the account (as for echovrce.com inside the window),
-written as `{"refresh_token", "refresh_token_expiry", "user_id", "username"}`, so the game
-starts signed in and its refresh token never rotates the launcher's out. It is renewed when
-it is for another account or has less than a day left, checked every ten minutes. Signing
-out of the launcher deletes it. The file never leaves the PC: "Upload logs" doesn't send
-it.
+An update never installs nEVR's files, whatever its manifest lists.
 
 ## Linux
 
-Proton loads `BugSplat64.dll` from the game's folder by itself (Wine has no builtin of
-it). Flat starts with `-windowed` (nEVR's: no headset, in a window) instead of `-noovr`.
-nEVR's logs are in the prefix's `drive_c/users/steamuser/AppData/Local/EchoVR/logs` (from 5.13
-on `…/AppData/Local/nevr/echovr/logs`), and nEVR's root is the prefix's
-`…/AppData/Local/nevr/echovr`: the launcher puts the runtime there only once Proton has made
-the prefix.
+Proton loads `BugSplat64.dll` and `hid.dll` from the game's folder. For Flat the launcher also
+puts EchoRelay's patch into `plugins-active/`: only it knows `-windowed` (no headset, in a
+window), and the game refuses `-noovr` alone. That is the same on Windows.
 
-"Upload logs" sends nEVR's newest start logs and crash records, its
-`bin/win10/logs/nevr-boot.jsonl`, the host's `nevr-bootstrap.jsonl`, and each plugin's
-newest logs from its folder in `plugin_logs`.
+"Upload logs" sends each plugin's newest logs from its folder in `plugin_logs`, EchoLoader 2's
+among them.
 
 ## The mods catalogue
 
@@ -333,7 +173,7 @@ it's in there, see [dev folders](dev-folders.md).
 - `url`: relative to the download mirrors (`release.echovr.de` / `evr.echo.taxi`), or an
   absolute `https://` URL on one of them or `release.echovr.de`. Required, with `sha256`, unless `shipped`.
 - `sha256`: the file's checksum. The launcher checks the download against it and notes it
-  in `launcher-mods.json`, so a file changed later is left out of `config.yaml`.
+  in `launcher-mods.json`, so a file changed later is left out.
 - `shipped`: the community update brings it; the page lists it under Installed mods when it is
   there, never downloads it, and never offers it under More mods.
 - `required`: the game needs it: always on, also with mods off, and never offered under
@@ -363,7 +203,7 @@ fields beside a `mods.json` entry's (and the mod's `publisher`, its GitHub accou
 | Field | Meaning |
 |---|---|
 | `prerelease` | A semver prerelease (`1.3.0-beta.1`) |
-| `requires` | `{"nevr": ">=4.1.0", "mods": [{"id": "…", "version": ">=1.0.0"}]}` |
+| `requires` | `{"mods": [{"id": "…", "version": ">=1.0.0"}]}`. A `nevr` range from before 0.14 is ignored |
 | `conflicts` | Mod ids that can't be on beside it |
 | `blocked` | `{"action", "note", "alert"}`: never offered |
 
@@ -387,10 +227,9 @@ fields beside a `mods.json` entry's (and the mod's `publisher`, its GitHub accou
   Report this mod (the logs go to the moderators with the mod and a note; needs the EchoVRCE
   sign-in), Homepage.
 - Install notes where a mod came from and what its version needs. **Get** offers to install
-  the mods it needs too, refuses a version that needs another nEVR (Beta brings the newest)
-  and one that can't run beside a mod that's on. **Update** goes through the same checks;
+  the mods it needs too, and refuses one that can't run beside a mod that's on. **Update** goes through the same checks;
   the update check and Play's update button leave a version that needs the player's OK (a
-  block, nEVR, a mod it needs or conflicts with) to the Mods page.
+  block, a mod it needs or conflicts with) to the Mods page.
 - Before a start a mod stays out when it is blocked, waits for a mod it needs (missing, off,
   out itself, or another version: a prerelease of it counts), or declares a conflict with one
   that's on (only the mod that declares it). What's left out leaves out what needs it, until
@@ -409,10 +248,8 @@ fields beside a `mods.json` entry's (and the mod's `publisher`, its GitHub accou
 
 ### A release in release-signer's shape
 
-Signing is optional. nEVR loads unsigned plugins unless it runs with
-`-require-signed-plugins`, and an entry with a loose DLL (`url`, `sha256`) stays as valid as
-ever. A release in release-signer's shape is one way to ship a mod, not a requirement; the
-launcher doesn't start nEVR with that flag.
+Signing is optional. An entry with a loose DLL (`url`, `sha256`) stays as valid as ever. A
+release in release-signer's shape is one way to ship a mod, not a requirement.
 
 A mod whose plugin is signed ships as a release of three files
 ([release-signer's `docs/plugin-release.md`](https://github.com/thesprockee/release-signer/blob/teth/plugin-release-spec/docs/plugin-release.md),
@@ -488,23 +325,17 @@ tables) is a **pack**: one zip, and a `pack` object in place of `file`, `url` an
   packages they add, script DLLs and `content.json`). Files at its top (a README) are left
   out; anything else refuses the pack.
 - Install puts the plugins and settings files into `plugins/` and the content pack into
-  `bin/win10/content/<content>/`, each plugin noted with its checksum, all on (a runtime
-  that loads plugins from nEVR's root gets both there before each start, above). Before that
+  `bin/win10/content/<content>/`, each plugin noted with its checksum, all on. Before that
   it installs the catalogue's `NvrContentOverlay.dll` when the version doesn't have it.
 - The page treats the pack as one mod: its plugins' rows say "part of <name>", and on, off
   or Remove on any of them is the pack's. Remove takes its plugins, settings files and
   content pack out (the overlay plugin stays).
-- `config.yaml` lists the overlay with `early: true` and `args: {"active": "<content>"}`,
-  and the pack's plugins, only when everything is in place: the pack on, mods on, its
-  files there, and a nEVR in the slot that loads plugins early (the launcher looks for its
-  early load pass in `BugSplat64.dll`). Otherwise none of it: a pack's plugins without
-  its game data would run on stock data. The nEVR card says why a pack stays off.
+- A start loads the overlay, with the argument `active` set to `<content>`, and the pack's
+  plugins only when everything is in place: the pack on, mods on, its files there. Otherwise
+  none of it: a pack's plugins without its game data would run on stock data.
 - The overlay serves the pack only on stock game files (it checks the manifests' sha256).
-  When an older installer changed them (a `.bak` beside a manifest, `.dll.orig` scripts),
-  the nEVR card says so: Install, then the version, checks and repairs them.
-- With a nEVR that can't load plugins early, the nEVR card has a **Channel…** button (to
-  Advanced settings: Beta brings that nEVR), and the pack's rows say "Off: needs Beta's
-  nEVR" ("Off: game files changed" when an installer changed them).
+  When an older installer changed them (a `.bak` beside a manifest, `.dll.orig` scripts), the
+  Mods page says so: Install, then the version, checks and repairs them.
 - `pack` entries are never `shipped` or `required`. A different `version` in the
   catalogue puts UPDATE on the pack's plugins, which reinstalls the pack.
 - One pack is served at a time (the first one on).
@@ -523,34 +354,14 @@ pack's `id`):
 | Server key | the server's socket key, unless the address carries it (`token=`) |
 | Discord ID, password | your account there |
 
-While that pack is the one served, every start writes into `config.yaml`:
-
-```yaml
-services:
-  socket_uri: "ws://host:7350/ws?format=evr&token=<server key>"
-identity:
-  discord_id: "<your Discord ID>"
-auth:
-  http_uri: "http://host:7350"
-  password: "<your password>"
-  server_key: "<server key>"
-```
-
-nEVR then logs in, matchmakes and (as a dedicated server, from the same file) registers
-there. `http_uri` is the same server's HTTP API: nEVR's own sign-in (a device code approved
-on echovrce.com) asks it instead of EchoVRCE, is turned down at once, and the game signs in
-with the account above; nEVR tries a sign-in it finds before the config's account, so the
-game's EchoVRCE sign-in waits as `.credentials.json.echovrce` meanwhile and is back for the
-next start without the pack. `${` in a value is written as `$${` (nEVR would read it as an
-environment variable). The password is in plain text there, as nEVR reads it: don't reuse a
-real one. Play's line says where a start goes ("EchoCombat on host:7350"). A launcher
-plugin can set such a server for every start of the live build, not only with a pack
-([../plugins/pages.md](../plugins/pages.md#the-games-server)); a pack that is on with a
-server of its own keeps that one.
-
-Today a game server under nEVR's `-server -headless` signs in but never begins a match
-(nevr-runtime's `docs/reference/server-mode-multiplayer-hang.md`), so a pack's own server
-can't host matches yet; signing in and matchmaking there work.
+While that pack is the one served, every start writes `_local/config.json` with that server for
+each of the game's services, and your account there in the login address (`discordid`, `auth`).
+The file carries the launcher's mark (`x-echovr-launcher`). A `config.json` of your own waits as
+`config.json.before-custom` meanwhile and is back for the next start on EchoVRCE. The password is
+in plain text there, as the game reads it: don't reuse a real one. Play's line says where a start
+goes ("EchoCombat on host:7350"). A launcher plugin can set such a server for every start of the
+live build, not only with a pack ([../plugins/pages.md](../plugins/pages.md#the-games-server)); a
+pack that is on with a server of its own keeps that one.
 
 The page's **Installed mods** card lists only what is installed. **More mods** offers
 the catalogue's entries that are neither required nor shipped and aren't in `plugins/`

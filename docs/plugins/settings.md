@@ -7,7 +7,7 @@ need no extra program: the same sheet works on Windows and Linux.
 
 The description says *what* can be set (type, label, help, range, choices), *how* its
 control looks (a style from a fixed list, so every plugin matches the launcher), and *where*
-the values go: nEVR's arguments for your plugin, or a settings file of your own.
+the values go: your plugin's arguments, or a settings file of your own.
 
 A plugin without a description keeps the **Options** editor (free key and value fields,
 see [local-plugins.md](local-plugins.md#options-args)).
@@ -56,7 +56,7 @@ left out; the rest still shows.
 ```
 
 - `schema`: `1`. A newer schema shows what this launcher knows of it.
-- `settings.store`: where values go (see **Stores**). Default: nEVR's arguments.
+- `settings.store`: where values go (see **Stores**). Default: the plugin's arguments.
 - `settings.row`: keys of up to two `bool` or `choice` settings to show on the plugin's
   row (as a checkbox, or a dropdown).
 - `settings.sections`: titled groups of `fields`. A plain `"fields": [...]` instead of
@@ -140,14 +140,14 @@ told twice.
 
 ## Stores
 
-### `args`: nEVR's arguments (the default)
+### `args`: the plugin's arguments (the default)
 
 ```json
 "store": { "kind": "args" }
 ```
 
 Values go into the launcher's choices for the version (`_local/launcher-mods.json`), then
-into `args:` of your entry in nEVR's `_local/config.yaml` before every start. They reach
+into EchoLoader 2's `echoloader.local.json` before every start. They reach
 `NvrPluginInitEx(ctx, args_json)` as strings, as every argument does
 ([local-plugins.md](local-plugins.md#options-args)). They apply **at the next start**. A
 value equal to the catalogue's default isn't kept.

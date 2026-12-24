@@ -115,8 +115,8 @@ GE-Proton runs `EchoXR.exe` (`proton waitforexitandrun`) with:
   `openxr/1/openxr_wivrn.json` (`/usr/share`, `/usr/local/share`, `XDG_DATA_DIRS` or the
   Flatpak), unless it is set already; no OpenVR runtime is needed since 0.4.0;
 - `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1`;
-- no DLL override: the mod loader, nEVR runtime, is the game's `BugSplat64.dll`, which
-  Wine has no builtin of;
+- no DLL override for the mod loader: EchoLoader 2 is the game's `BugSplat64.dll`, which Wine
+  has no builtin of;
 - `ECHOXR_VR_SERVICE=ready` once the runtime's service runs: SteamVR's `vrserver`
   (started through `steam://run/250820` when it isn't, waiting up to a minute) or WiVRn's
   `wivrn/comp_ipc` socket (`wivrn-server`, or the Flatpak's, started when it isn't).

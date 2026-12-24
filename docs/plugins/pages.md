@@ -8,7 +8,7 @@ lists.
 
 Plugins with code are schema 2 ([v2.md](v2.md)). The first-party plugins are schema 2.
 
-Mods are different: they are Echo VR add-ons, and nEVR loads them into the game
+Mods are different: they are Echo VR add-ons, and EchoLoader 2 loads them into the game
 ([../launcher/mods.md](../launcher/mods.md)).
 
 The example was the Event lobbies plugin, up to version 0.1.3 (in git history:
@@ -82,7 +82,6 @@ before it does anything:
 | Talk to servers you type in its settings | `{settings.…}` in a request's server |
 | Use your classic lobbies password | `launcher.relay.password` anywhere |
 | Change the server Echo VR plays on | a `server` step with an address |
-| Set up a game server in Echo VR's folder | a `host` step |
 | Change EchoXR's settings in every installed version | an `echoxr` settings store |
 | Start Echo VR | a `play` step |
 | Run game servers on this PC | `"services": ["server-host"]` in a schema 2 plugin's `permissions` ([v2.md](v2.md)) |
@@ -182,7 +181,7 @@ the signature before beside the new one).
 - **`page.builtin`:** a page the launcher draws itself, for one plugin only: `"server-host"` for
   the plugin `server-host` (0.12.3 on, `launcher.features.server_host`). Launchers without it
   draw `columns`, so those say to update. A built-in page named by another plugin is left out
-  with a warning. See [server-host/README.md](server-host/README.md).
+  with a warning. See [rust-server-host/README.md](rust-server-host/README.md).
 
 ## Text: templates
 
@@ -197,7 +196,8 @@ Every text in a page is a template. `{path}` is filled from the page's context:
 | `launcher.relay.password` | that account's password, **only in a request's `body` to that server** (`http://` + `launcher.relay.server`) and in a `server` step to it; everywhere else it is empty (0.12.4 on; before, every page had it) |
 | `launcher.event_builds` | the installed event builds: `[{"id": "halloween", "version": "pc-halloween-2018", "name": "Halloween 2018"}]` |
 | `launcher.server.address`, `.name`, `.kind`, `.discord_id`, `.display_name`, `.plugin` | the server the live build plays on instead of EchoVRCE, as a plugin's `server` step set it (empty: EchoVRCE; `kind`: `nakama` or `echorelay`), and that plugin's id. Its key and password aren't shown. Launchers before 0.11.11-beta.1 have no `launcher.server` |
-| `launcher.features.server`, `.echorelay`, `.host` | `true` when this launcher has the `server` step, its EchoRelay kind (0.11.12 on) and the `host` step (0.11.15 on): a plugin can say when it needs a newer launcher |
+| `launcher.features.server`, `.echorelay` | `true` when this launcher has the `server` step and its EchoRelay kind (0.11.12 on): a plugin can say when it needs a newer launcher |
+| `launcher.features.host` | `false` since 0.14.1: the `host` step, which set up a nEVR game server, went with nEVR. Game servers are the Rust Server Host plugin's |
 | `launcher.features.form`, `.presets`, `.echoxr_settings` | `true` when this launcher draws the `form` and `presets` blocks and keeps an `echoxr` store beside EchoXR (0.11.16 on) |
 | `launcher.features.server_host` | `true` when this launcher has the Server host plugin's built-in page (0.12.3 on) |
 | `item` | inside a list: its row |
@@ -284,25 +284,20 @@ to why (the page shows it where it likes, e.g. `{"text": "{page.error}", "tone":
 | `{"refresh": ["matches", "current"]}` | fetches those data sources again now |
 | `{"server": {"kind": "nakama", "address": "…", "key": "…", "discord_id": "…", "password": "…", "name": "…"}}` | the live build plays on that Nakama server instead of EchoVRCE from its next start: the launcher asks the player first, and No ends the action. `{"server": null}` (or an empty address) is EchoVRCE again, without asking. See **The game's server** |
 | `{"server": {"kind": "echorelay", "address": "host:port", "display_name": "…", "password": "…"}}` | the same for an EchoRelay server, as that name and password |
-| `{"host": {"folder": "server", "discord_id": "…", "password": "…", "regions": "…", "guilds": "…", "port": "6792", "socket_uri": "…", "serverdb_uri": "…", "http_uri": "…", "http_key": "…", "server_key": "…", "mods": true, "save": "page.host"}}` | writes a game server's own setup into the live build once the player says yes (0.12.4 on: before, without asking). What it wrote goes to `save`. See **A game server's setup** |
 
 ### The game's server
 
-What a `server` step sets is the server nEVR connects to: the launcher writes it into
-`config.yaml` before every start of the live build, as it does for a content pack's own
-server ([../launcher/mods.md](../launcher/mods.md#a-packs-own-server): the same fields, the same
-rules for the address). The game's own `_local/config.json` can't do it while nEVR runs:
-nEVR sends every `ws://` and `wss://` address in it through its bridge to its own server.
+The launcher writes the server a `server` step sets into the game's `_local/config.json` before
+every start of the live build, as it does for a content pack's own server
+([../launcher/mods.md](../launcher/mods.md#a-packs-own-server): the same fields, the same rules
+for the address). A player's own `config.json` is kept as `config.json.before-custom` and comes
+back with EchoVRCE.
 
-- **On an EchoRelay server** the live build starts the way the event builds do: EchoLoader 2
-  in nEVR's place (nEVR waits beside it as `BugSplat64.nevr.dll`), EchoRelay's patch as its
-  plugin in `plugins-echorelay/`, and a `_local/config.json` naming the server and the account
-  (a player's own kept as `config.json.before-echorelay`). The first PLAY sets that up
-  (EchoRelay's game files, EchoLoader). Every start copies the mods that are on (what nEVR
-  would load, content packs included) beside the patch, their arguments in a marked
-  `echoloader.local.json`; `plugins/` itself stays nEVR's. A start on EchoVRCE or a
-  Nakama server, Back to EchoVRCE, or removing the plugin puts it all back. JOIN on an
-  EchoVRCE match says why it can't while the live build plays on EchoRelay.
+- **On an EchoRelay server** EchoRelay's patch loads beside the mods that are on, from
+  `plugins-active/`, and `_local/config.json` names the server and the account. The first PLAY
+  downloads the patch. A start on EchoVRCE or a Nakama server, Back to EchoVRCE, or removing the
+  plugin puts it all back. JOIN on an EchoVRCE match says why it can't while the live build plays
+  on EchoRelay.
 - **Which server a start uses:** a content pack that is on and has a server of its own uses
   that one. Otherwise the start uses the server a plugin set, and otherwise EchoVRCE.
   Event builds keep the classic lobbies.
@@ -312,45 +307,3 @@ nEVR sends every `ws://` and `wss://` address in it through its bridge to its ow
   server is set, Play's line says `Server: <name>`.
 - **The example:** [game-server/plugin.json](game-server/plugin.json), the Game server
   plugin.
-
-### A game server's setup
-
-A `host` step writes a server's own setup into the live build, in `_local/<folder>/`
-(`folder`: letters, digits, `-` and `_`; `server` if empty):
-
-- **`config.yaml`:** the server account (`discord_id`, `password`), the services it signs
-  in and registers with (`socket_uri`, `serverdb_uri`, `http_uri`, `http_key`, `server_key`),
-  its `regions` and `guilds` (each comma-separated), and with `mods` (the default) the
-  plugins the Mods page has on, a content pack's included. The step sets only these keys:
-  what the host added to the file by hand stays when the step runs again, and a value the
-  step leaves empty keeps the host's own.
-- **`config.json`:** the file the game's `-config-path` names. Its folder is where nEVR
-  finds that `config.yaml`. A runtime from nevr-runtime #1255 on refuses `-config-path`:
-  it gets `-config <config.json> -config-file <config.yaml>` instead.
-- **A start script:** `start-server.cmd` on Windows, `start-server.sh` on Linux. It runs
-  `echovr.exe -server -headless -noovr -port <port> -config-path …`. nEVR ends a server
-  after each match, and the script starts it again:
-  - **On Windows** the server has a console window of its own. To stop it, close that
-    window, then press S in the script's.
-  - **On Linux** the script runs the server through the launcher's Proton, in a Wine
-    prefix of its own (`linux/servers/<folder>` in the launcher's data), so the player's
-    game can run beside it. Ctrl+C stops it.
-
-`save` gets `folder`, `config` (the `config.json`), `script` and `command` (how to run the
-script). The step ends the action when:
-- the version is an event build, or has no nEVR in its slot (on an EchoRelay server, for
-  example);
-- the account is missing, or the port isn't digits;
-- on Linux, the game was never set up there (PLAY does it).
-
-The launcher writes that folder only in this step: PLAY and its keeper keep to the game's
-own `_local/config.yaml`, where it sets only its own keys. A server signs in only as its own account, with nEVR 4.1.0 on: it keeps its sign-in
-beside its own `config.yaml`, never the player's. A guild it hosts for has to give that
-account its server host role, or it registers for no guild. Content packs on a server need
-nEVR 4.1.0 or newer.
-
-`socket_uri` is always written: EchoVRCE's (`ws://g.echovrce.com:80/spr`) when the plugin
-leaves it empty, since nEVR refuses to start a server without one.
-
-The Server host plugin itself (0.2.0 on) no longer uses this step: it has a page of its
-own, [server-host/README.md](server-host/README.md).

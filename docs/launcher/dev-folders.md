@@ -143,9 +143,7 @@ doesn't have it yet.
 4. **Use code** again in the launcher (or wait for the next update check): a newer
    `version` shows as UPDATE on the pack's rows; GET installs it the first time.
 
-A pack's plugins only run on a nEVR with the early load pass (the launcher's Beta channel
-for now): on another one the Mods page keeps the pack off and its **Channel…** button opens
-Advanced settings. A pack that changes gameplay also needs its own game servers: players
+A pack that changes gameplay also needs its own game servers: players
 point their game at one under Settings → Launch options → **<Pack> server**
 ([mods.md](mods.md#a-packs-own-server)).
 

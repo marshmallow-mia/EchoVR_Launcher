@@ -27,7 +27,7 @@ Rules the launcher enforces (see `src/core/launcher/catalog.rs`):
   own `_local/` and `_temp/` folders are never checked.
 - `publisher_lock`: makes it an event build, played on the classic lobbies
   ([EchoRelay](https://github.com/heisthecat31/EchoRelay)) server set in Settings. Its
-  install gets EchoLoader 2 in the crash reporter's place (`BugSplat64.dll`, as nEVR is on
+  install gets EchoLoader 2 in the crash reporter's place (`BugSplat64.dll`, as on
   the live build) and EchoRelay's patch as its plugin (`plugins/EchoRelay.Patch.dll`;
   Halloween 2017 also gets `NvrMissingTextures.dll` for the textures its package lacks).
   A build set up the way EchoRelay's own installer does it (the patch as `dbgcore.dll`, or
