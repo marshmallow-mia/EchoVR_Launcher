@@ -391,6 +391,39 @@ fn aside_name(file: &Path) -> PathBuf {
         .unwrap_or(first)
 }
 
+/// The files a release has beside the executable: only their `.old` ones are the launcher's.
+const PACKAGE_FILES: [&str; 5] = [
+    "EchoVR_Launcher",
+    "EchoVR_Launcher.exe",
+    "WebView2Loader.dll",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt",
+];
+
+/// The files in `dir` that an update put aside there ([`aside_name`]) for the executable
+/// `exe` and the files that come with it. Any other `.old` file is the player's: the
+/// launcher can lie in Downloads or a home folder.
+fn put_aside(dir: &Path, exe: &str) -> Vec<PathBuf> {
+    let ours = |name: &str| {
+        let Some(file) = name.strip_suffix(OLD) else {
+            return false;
+        };
+        let known = |f: &str| f == exe || PACKAGE_FILES.contains(&f);
+        known(file)
+            || file.rsplit_once('.').is_some_and(|(f, n)| {
+                n.len() == 1 && ('1'..='9').contains(&n.chars().next().unwrap_or('0')) && known(f)
+            })
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| ours(&e.file_name().to_string_lossy()))
+        .map(|e| PathBuf::from(e.file_name()))
+        .collect()
+}
+
 /// At a start: removes what an update left beside the executable (the replaced files, an
 /// unpacking that didn't finish).
 pub fn clean_up() {
@@ -398,15 +431,15 @@ pub fn clean_up() {
     if let Some(img) = appimage() {
         let _ = std::fs::remove_file(appimage_staging(&img));
     }
-    let Some(dir) = executable().and_then(|e| e.parent().map(Path::to_path_buf)) else {
+    let Some(exe) = executable() else {
+        return;
+    };
+    let Some(dir) = exe.parent().map(Path::to_path_buf) else {
         return;
     };
     let _ = std::fs::remove_dir_all(dir.join(STAGING));
-    let mut old = Vec::new();
-    if collect(&dir, Path::new(""), &mut old).is_err() {
-        return;
-    }
-    old.retain(|r| r.to_string_lossy().ends_with(OLD));
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    let mut old = put_aside(&dir, &name);
     let remove = |old: &mut Vec<PathBuf>, last: bool| {
         old.retain(|rel| match std::fs::remove_file(dir.join(rel)) {
             Ok(()) => {
@@ -642,6 +675,37 @@ aa  Echo_VR_Launcher-0.11.18-linux.zip
             std::fs::read_to_string(app.join("EchoVR_Launcher.exe.2.old")).unwrap(),
             "beta.3"
         );
+    }
+
+    /// Only the launcher's own old files go at a start, never a player's.
+    #[test]
+    fn a_players_old_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = [
+            "EchoVR_Launcher.exe.old",
+            "EchoVR_Launcher.exe.2.old",
+            "WebView2Loader.dll.old",
+            "LICENSE.old",
+            "Echo.exe.old",
+        ];
+        let theirs = [
+            "save.old",
+            "notes.txt.old",
+            "EchoVR_Launcher.exe",
+            "EchoVR_Launcher.exe.backup.old",
+            "sub/LICENSE.old",
+            "sub/config.old",
+        ];
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for f in ours.iter().chain(&theirs) {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        // The executable renamed to Echo.exe.
+        let mut found = put_aside(dir.path(), "Echo.exe");
+        found.sort();
+        let mut want = ours.map(PathBuf::from).to_vec();
+        want.sort();
+        assert_eq!(found, want);
     }
 
     #[test]
