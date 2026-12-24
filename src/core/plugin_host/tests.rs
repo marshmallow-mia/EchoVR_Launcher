@@ -347,6 +347,20 @@ fn rust_server_host_plugin_enforces_ui_constraints() {
         ]
     );
 
+    // Settings tab, not signed in: a code or a password, which has its fields only when asked.
+    r.event(UiEvent::Tab("main_tabs".into(), 3));
+    let settings = next_page(&r, Duration::from_secs(5)).expect("Settings tab page");
+    let text = format!("{:?}", settings.nodes);
+    assert!(text.contains("discord_sign_in"), "{text}");
+    assert!(!text.contains("save_password"), "{text}");
+    r.event(UiEvent::Clicked("toggle_password".into()));
+    let settings = next_page(&r, Duration::from_secs(5)).expect("Settings with the password");
+    let text = format!("{:?}", settings.nodes);
+    assert!(
+        text.contains("save_password") && text.contains("discord_id"),
+        "{text}"
+    );
+
     // Doctor tab: renders the doctor checks table.
     r.event(UiEvent::Tab("main_tabs".into(), 4));
     let doctor = next_page(&r, Duration::from_secs(5)).expect("Doctor tab page");
