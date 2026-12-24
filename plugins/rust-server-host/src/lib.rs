@@ -7,7 +7,7 @@
 //! - Games: mode & map filters, EchoCombat, faster player updates, 8v8, debug logging,
 //!   and Cheat checks (strictly Log or Enforce). No balance settings are exposed.
 //! - Console: live redacted Echo-RS console with filter, follow, copy, and log folder access.
-//! - Settings: EchoVRCE Discord OAuth / launcher account / pasted config.json / Standalone LAN,
+//! - Settings: EchoVRCE account (Discord ID and password) / pasted config.json / Standalone LAN,
 //!   guilds, regions, UPnP vs playit.gg, `.butter` replays & Replay Bot, autostart, and alerts.
 //! - Doctor: checks Echo-RS binary, backend connection, UDP ports, network/IP, and Windows
 //!   Firewall with one-click fixes.
@@ -47,9 +47,6 @@ const TAB_DOCTOR: u32 = 4;
 enum AsyncOp {
     DownloadServer,
     CheckUpdate,
-    LinkLauncherAccount,
-    DiscordSignIn,
-    RefreshGuilds,
     Doctor,
     FixFirewall,
     ReplayLink,
@@ -360,31 +357,20 @@ fn handle_click(s: &mut S, id: &str) {
         "toggle_playit_guide" => {
             s.show_playit_guide = !s.show_playit_guide;
         }
-        "link_launcher_account" => {
-            s.start_op(
-                AsyncOp::LinkLauncherAccount,
-                "link_launcher_account",
-                json!({}),
-            );
-        }
-        "discord_sign_in" => {
-            s.start_op(AsyncOp::DiscordSignIn, "start_discord_sign_in", json!({}));
-        }
-        "cancel_sign_in" => {
-            if let Ok(v) = call("cancel_sign_in", &json!({})) {
-                s.state = v;
-            }
-        }
-        "sign_out_account" => match call("sign_out_account", &json!({})) {
+        "save_password" => match call("save_secret", &json!({ "field": "password" })) {
             Ok(v) => {
                 s.state = v;
-                host::notify("Signed out of Echo-RS EchoVRCE account", Tone::Normal);
+                host::notify("Saved your EchoVRCE account for the servers", Tone::Good);
             }
             Err(e) => s.error = e,
         },
-        "refresh_guilds" => {
-            s.start_op(AsyncOp::RefreshGuilds, "refresh_guilds", json!({}));
-        }
+        "sign_out_account" => match call("sign_out_account", &json!({})) {
+            Ok(v) => {
+                s.state = v;
+                host::notify("The servers' EchoVRCE account is forgotten", Tone::Normal);
+            }
+            Err(e) => s.error = e,
+        },
         "save_config_json" => match call("save_secret", &json!({ "field": "config_json" })) {
             Ok(v) => {
                 s.state = v;
@@ -473,6 +459,7 @@ fn handle_change(s: &mut S, id: &str, val: &str) {
         "console_filter" => s.console_filter = val.to_string(),
         "sign_in" => s.patch(json!({ "sign_in": val })),
         "builtin_bind" => s.patch(json!({ "builtin_bind": val })),
+        "discord_id" => s.patch(json!({ "discord_id": val.trim() })),
         "region" => s.patch(json!({ "region": val })),
         "guilds" => s.patch(json!({ "guilds": val })),
         "playit_tunnels" => s.patch(json!({ "playit_tunnels": val })),
@@ -586,24 +573,6 @@ fn handle_service_done(s: &mut S, ticket: u32, result: Result<String, String>) {
             } else {
                 host::notify("Checking GitHub for Echo-RS updates…", Tone::Normal);
             }
-            s.refresh();
-        }
-        (AsyncOp::LinkLauncherAccount | AsyncOp::DiscordSignIn, Ok(body)) => {
-            let v = parse(&body);
-            let who = text_at(&v, "username");
-            let label = if who.is_empty() {
-                text_at(&v, "discord_id")
-            } else {
-                who
-            };
-            host::notify(&format!("Signed in to EchoVRCE as {label}"), Tone::Good);
-            s.refresh();
-            if s.tab == TAB_DOCTOR {
-                s.start_op(AsyncOp::Doctor, "doctor", json!({}));
-            }
-        }
-        (AsyncOp::RefreshGuilds, Ok(_)) => {
-            host::notify("Guild list refreshed", Tone::Good);
             s.refresh();
         }
         (AsyncOp::Doctor, Ok(body)) => {
@@ -1035,7 +1004,7 @@ fn render_settings_tab(c: &mut Kids, s: &S) {
         "sign_in",
         "Connection mode",
         vec![
-            ("discord".into(), "EchoVRCE (Discord sign-in)".into()),
+            ("discord".into(), "EchoVRCE".into()),
             ("config".into(), "Custom config.json / ServerDB URL".into()),
             (
                 "builtin".into(),
@@ -1047,76 +1016,46 @@ fn render_settings_tab(c: &mut Kids, s: &S) {
 
     match sign_in.as_str() {
         "discord" => {
-            let username = text_at(&s.state, "account.username");
             let discord_id = text_at(&s.state, "account.discord_id");
-            let launcher_signed_in = at(&s.info, "echovrce.signed_in")
+            let has_password = at(&s.state, "has_password")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let linking = s.is_busy(AsyncOp::LinkLauncherAccount);
-            let signing_in = s.is_busy(AsyncOp::DiscordSignIn);
-
-            if !username.is_empty() || !discord_id.is_empty() {
-                let who = if username.is_empty() {
-                    discord_id.clone()
-                } else {
-                    format!("{username} ({discord_id})")
-                };
-                c.text(format!("Signed in to EchoVRCE as {who}."), Tone::Good);
-                c.buttons(vec![
-                    button("sign_out_account", "Sign out")
-                        .danger()
-                        .enabled(!live),
-                    button(
-                        "refresh_guilds",
-                        if s.is_busy(AsyncOp::RefreshGuilds) {
-                            "Refreshing guilds…"
-                        } else {
-                            "Refresh guilds"
-                        },
-                    )
-                    .enabled(!live && !s.is_busy(AsyncOp::RefreshGuilds)),
-                ]);
+            if discord_id.is_empty() {
+                c.warn("Enter your Discord ID and EchoVRCE password: the servers register with them.");
             } else {
-                c.warn("Not signed in to EchoVRCE yet.");
-                let mut btns = Vec::new();
-                if launcher_signed_in {
-                    btns.push(
-                        button(
-                            "link_launcher_account",
-                            if linking {
-                                "Linking launcher account…"
-                            } else {
-                                "Use launcher's EchoVRCE account"
-                            },
-                        )
-                        .primary()
-                        .enabled(!linking && !signing_in),
-                    );
-                }
-                btns.push(
-                    button(
-                        "discord_sign_in",
-                        if signing_in {
-                            "Waiting for Discord approval…"
-                        } else {
-                            "Sign in with Discord"
-                        },
-                    )
-                    .enabled(!linking && !signing_in),
+                c.text(
+                    format!("The servers register with EchoVRCE as Discord ID {discord_id}."),
+                    Tone::Good,
                 );
-                c.buttons(btns);
             }
-
-            let flow_kind = text_at(&s.state, "sign_in_flow.kind");
-            if flow_kind == "waiting" {
-                let code = text_at(&s.state, "sign_in_flow.code");
-                let url = text_at(&s.state, "sign_in_flow.url");
-                c.value("Approve this code on echovrce.com", code, true);
-                if !url.is_empty() {
-                    c.value("Approval page", url, true);
-                }
-                c.button(button("cancel_sign_in", "Cancel sign-in"));
-            }
+            // Before one is set: the ID the launcher is signed in with.
+            let typed = s.cfg_str("discord_id", "");
+            let shown = if typed.is_empty() {
+                text_at(&s.state, "launcher_discord_id")
+            } else {
+                typed
+            };
+            c.field(
+                "discord_id",
+                "Your Discord ID",
+                &shown,
+                "A number of 17 to 20 digits (Discord: Copy User ID)",
+            );
+            c.secret(
+                "password",
+                "EchoVRCE password (not Discord's; kept in OS secrets)",
+                if has_password {
+                    "Saved. Type a new one to change it"
+                } else {
+                    "The password of your EchoVRCE account"
+                },
+            );
+            c.buttons(vec![
+                button("save_password", "Save password").primary(),
+                button("sign_out_account", "Forget account")
+                    .danger()
+                    .enabled(!live && (has_password || !discord_id.is_empty())),
+            ]);
 
             // Guild selection
             if let Some(guilds) = at(&s.state, "guilds").and_then(Value::as_array) {
