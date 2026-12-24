@@ -41,6 +41,8 @@ pub(super) fn job_err(e: anyhow::Error, title: &str) -> JobResult {
 
 pub(super) fn update(d: &mut Dashboard, ctx: &egui::Context, v: InstalledVersion) {
     let id = v.id.clone();
+    d.notices
+        .withdraw(&super::notices::Action::UpdateVersion(id.clone()));
     // Asked for: the newest, also when it was gone back from.
     if d.state.holds.remove(&format!("game:{id}")).is_some() {
         d.save();
@@ -200,11 +202,9 @@ pub(super) fn repair_game(d: &mut Dashboard, ctx: &egui::Context, id: &str) {
 }
 
 /// Copy elsewhere `id`, found to be `e`'s build (the live one), gets what an install
-/// gets: it counts as that build from now on (its update, REPAIR, repairs), then its
-/// files are checked against the build's checksums and the broken ones fetched again
-/// (through the admin helper where the folder needs it), with its update. It keeps its
-/// name. While Echo VR runs from it or a job has it, only the
-/// first part: REPAIR, or a content pack's question, does the rest.
+/// gets: it counts as that build from now on (its update, REPAIR, repairs). Its files are
+/// left as they are: a copy found on the PC is often modded on purpose (scripts, game
+/// data), so only the player's own REPAIR on the Install page checks and fetches them.
 pub(super) fn check_existing(d: &mut Dashboard, ctx: &egui::Context, e: VersionEntry, id: &str) {
     let Some(v) = d.state.versions.iter_mut().find(|v| v.id == id) else {
         return;
@@ -213,11 +213,12 @@ pub(super) fn check_existing(d: &mut Dashboard, ctx: &egui::Context, e: VersionE
     v.update_manifest = e.update_manifest.clone();
     let v = v.clone();
     d.save();
-    tracing::info!("{}: counts as {} now", v.id, e.id);
-    if d.files_in_use(&v).is_some() || d.busy_with(&res(&v.id, false)).is_some() {
-        return;
-    }
-    reinstall(d, ctx, e, v);
+    tracing::info!(
+        "{}: counts as {} now (its files left as they are)",
+        v.id,
+        e.id
+    );
+    let _ = ctx;
 }
 
 /// Asks for the executable of an Echo VR copy already on this PC: its install root, or
@@ -250,6 +251,7 @@ pub(super) fn add_existing(d: &mut Dashboard) {
     } else if let Some(id) = d.state.add_external(&root, None) {
         d.state.selected = Some(id);
         d.save();
+        d.notify("Echo VR is added: EVR-Runtime is installed into it in the background");
     } else {
         d.dialogs
             .info("Already added", "This install is already in the list.");
@@ -409,7 +411,6 @@ pub(super) fn manage_menu(
     enum Act {
         Update,
         GoBack,
-        Nevr,
         Verify,
         Open,
         Shortcut,
@@ -443,30 +444,12 @@ pub(super) fn manage_menu(
                     "Put back the files the last update replaced",
                 )
                 .unless(changes),
-                // On nEVR 6's layout the update that brought it kept no way back.
-                None if crate::core::launcher::home::of(v).is_some() => {
-                    MenuItem::row("Undo update", "").unless(Some(
-                        "Nothing to undo: the update to nEVR 6 can't be undone, and no update has replaced files since",
-                    ))
-                }
                 None => MenuItem::row("Undo update", "").unless(Some(
                     "Nothing to undo: no update has replaced files here yet",
                 )),
             },
             Some(Act::GoBack),
         ));
-        // The live build updates to nEVR: which release, from a list (Settings' "nEVR
-        // version"), not guessed through Undo.
-        if v.publisher_lock.is_none() && v.update_manifest.is_none() {
-            menu.push((
-                MenuItem::row(
-                    "Change nEVR version…",
-                    "Pick the nEVR release Echo VR has: a channel's newest, or an older or newer one to stay at",
-                )
-                .unless(changes),
-                Some(Act::Nevr),
-            ));
-        }
         menu.push((
             MenuItem::row(
                 "Check files",
@@ -528,23 +511,9 @@ pub(super) fn manage_menu(
             "Update, verify, patch, open or remove",
         )
         .and_then(|i| acts.into_iter().nth(i).flatten());
-    // "Change nEVR version…": the list opens where MANAGE is.
-    let nevr_key = format!("nevr-{}", v.id);
-    if k.menu_open(&nevr_key) {
-        let (picks, items, _) = super::settings::nevr_menu(d);
-        let pw = 300.0f32.max(w);
-        let anchor = k.rect(x + w - pw, y, pw, h);
-        if let Some(p) = k
-            .menu_at(&nevr_key, anchor, &items)
-            .and_then(|i| picks.get(i))
-        {
-            super::settings::pick_nevr(d, ctx, p);
-        }
-    }
     // Rows that can't be used now are off (their tip says why): a pick is always allowed.
     match picked {
         Some(Act::Update) => update(d, ctx, v.clone()),
-        Some(Act::Nevr) => k.toggle_menu(&nevr_key),
         Some(Act::GoBack) => {
             let part = crate::core::launcher::goback::Part::Game {
                 version: v.id.clone(),

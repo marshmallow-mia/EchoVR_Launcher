@@ -1,4 +1,4 @@
-//! Parsed update manifest: the PC update's, and the Quest's line for nEVR.
+//! Parsed update manifest for PC updates and build checksums.
 //!
 //! Body grammar (whitespace-separated; `#` comments and blank lines ignored):
 //!
@@ -16,22 +16,6 @@
 //!   # Size:     5024528313
 //!   # Root:     ready-at-dawn-echo-arena/
 //! ```
-//!
-//! The PC update (main's or a channel's overlay) may name a release of nEVR from nEVR's own
-//! signed releases ([`crate::core::nevr_release`]) per platform, which then replaces its
-//! nEVR line; `none` turns off one the overlay would inherit. A channel of nEVR's (`beta`)
-//! names the release that channel has when the update is read. For `stable` and `beta` the
-//! player's pick is taken instead (Settings' "nEVR channel", any channel nEVR's manifest
-//! has, `pc_update::channel_for`); launchers before that setting follow the name as given:
-//!
-//! ```text
-//!   # nEVR windows: 5.8.1
-//!   # nEVR linux:   beta
-//! ```
-//!
-//! Launchers before 0.13.11 read a Quest line too, `# nEVR quest: <version|channel|none>`
-//! (`quest/updates-nevr/`); the Quest follows nEVR's channels on its own now
-//! ([`crate::core::nevr_release::quest_offer`]).
 //!
 //! Manifest paths end up in local filesystem paths, so entry paths are validated strictly
 //! here.
@@ -68,11 +52,6 @@ pub struct Manifest {
     pub archive_size: Option<u64>,
     /// ...and the one folder in it the entry paths are relative to ("name/").
     pub archive_root: Option<String>,
-    /// `# nEVR windows:` / `# nEVR linux:` / `# nEVR quest:`: a version, a channel of
-    /// nEVR's, or `none`.
-    pub nevr_windows: Option<String>,
-    pub nevr_linux: Option<String>,
-    pub nevr_quest: Option<String>,
 }
 
 /// Only unreserved path characters, no `.`/`..`/empty segments.
@@ -118,12 +97,6 @@ fn parse_archive_header(m: &mut Manifest, line: &str) {
         m.archive_size = Some(size);
     } else if let Some(name) = root_header(line) {
         m.archive_root = Some(format!("{name}/"));
-    } else if let Some(v) = nevr_header(line, "windows") {
-        m.nevr_windows = Some(v);
-    } else if let Some(v) = nevr_header(line, "linux") {
-        m.nevr_linux = Some(v);
-    } else if let Some(v) = nevr_header(line, "quest") {
-        m.nevr_quest = Some(v);
     }
 }
 
@@ -139,14 +112,6 @@ fn root_header(line: &str) -> Option<&str> {
             .chars()
             .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
     plain.then_some(name)
-}
-
-/// `# nEVR <platform>: <version|channel|none>` -> the value. Launchers before 0.13.0-alpha.6
-/// take only a version (or `none`), and a channel's line is nothing to them.
-fn nevr_header(line: &str, platform: &str) -> Option<String> {
-    let v = header(line, &format!("nEVR {platform}"))?;
-    (crate::core::nevr_release::semver_ok(v) || crate::core::nevr_release::channel_ok(v))
-        .then(|| v.to_string())
 }
 
 impl Manifest {
@@ -219,15 +184,6 @@ impl Manifest {
     /// path (case-insensitive) or is added, and downloads from `over`'s own folder. A
     /// channel's overlay replaces main only where it has a replacement.
     pub fn overlay(&mut self, over: Manifest) {
-        if over.nevr_windows.is_some() {
-            self.nevr_windows = over.nevr_windows;
-        }
-        if over.nevr_linux.is_some() {
-            self.nevr_linux = over.nevr_linux;
-        }
-        if over.nevr_quest.is_some() {
-            self.nevr_quest = over.nevr_quest;
-        }
         for e in over.entries {
             self.entries
                 .retain(|m| !m.path.eq_ignore_ascii_case(&e.path));
@@ -236,29 +192,6 @@ impl Manifest {
                 ..e
             });
         }
-    }
-
-    /// The nEVR release ([`crate::core::nevr_release`]) this update installs on `platform`
-    /// (`windows`, `linux`; `quest` for the headset) in place of its own nEVR line, if it
-    /// names one.
-    pub fn nevr_release(&self, platform: &str) -> Option<&str> {
-        let v = match platform {
-            "linux" => &self.nevr_linux,
-            "quest" => &self.nevr_quest,
-            _ => &self.nevr_windows,
-        };
-        v.as_deref().filter(|v| *v != "none")
-    }
-
-    /// `version` in place of what this update names for nEVR on `platform` (the release its
-    /// channel has now).
-    pub fn set_nevr_release(&mut self, platform: &str, version: &str) {
-        let v = match platform {
-            "linux" => &mut self.nevr_linux,
-            "quest" => &mut self.nevr_quest,
-            _ => &mut self.nevr_windows,
-        };
-        *v = Some(version.to_string());
     }
 
     /// A build file manifest's archive, beside it.
@@ -327,53 +260,6 @@ mod tests {
         // Unsafe names are dropped, not used.
         let bad = Manifest::parse("# Archive: ../x.zip\n# Root: ../\n", "https://h/m").unwrap();
         assert_eq!((bad.archive, bad.archive_root), (None, None));
-    }
-
-    #[test]
-    fn reads_the_nevr_release_per_platform() {
-        let main = Manifest::parse(
-            &format!("# nEVR windows: 5.8.1\n# nEVR linux:   5.8.0\nadd BugSplat64.dll {SHA}\n"),
-            "https://h/m",
-        )
-        .unwrap();
-        assert_eq!(main.nevr_release("windows"), Some("5.8.1"));
-        assert_eq!(main.nevr_release("linux"), Some("5.8.0"));
-        // A channel's overlay replaces what it names; `none` turns one off.
-        let mut m = main.clone();
-        m.overlay(Manifest::parse("# nEVR linux: none\n", "https://h/beta/m").unwrap());
-        assert_eq!(
-            (m.nevr_release("windows"), m.nevr_release("linux")),
-            (Some("5.8.1"), None)
-        );
-        // Not a version: not taken.
-        let bad =
-            Manifest::parse("# nEVR windows: ../5\n# nEVR linux: 5.8\n", "https://h/m").unwrap();
-        assert_eq!((bad.nevr_windows, bad.nevr_linux), (None, None));
-        // A channel of nEVR's is, until the release it has now is put in its place.
-        let mut m = main.clone();
-        m.overlay(Manifest::parse("# nEVR windows: beta\n", "https://h/alpha/m").unwrap());
-        assert_eq!(m.nevr_release("windows"), Some("beta"));
-        m.set_nevr_release("windows", "6.0.0");
-        assert_eq!(m.nevr_release("windows"), Some("6.0.0"));
-        for not in ["Beta", "beta 2", "be-ta", ""] {
-            let m = Manifest::parse(&format!("# nEVR windows: {not}\n"), "https://h/m").unwrap();
-            assert_eq!(m.nevr_windows, None, "{not}");
-        }
-    }
-
-    #[test]
-    fn reads_the_quests_line() {
-        let main = Manifest::parse("# nEVR quest: none\n", "https://h/quest/m").unwrap();
-        assert_eq!(main.nevr_release("quest"), None);
-        let mut m = main.clone();
-        m.overlay(Manifest::parse("# nEVR quest: beta\n", "https://h/quest/alpha/m").unwrap());
-        assert_eq!(
-            (m.nevr_release("quest"), m.nevr_release("windows")),
-            (Some("beta"), None)
-        );
-        // The PC's lines say nothing for the headset, nor the headset's for the PC.
-        let pc = Manifest::parse("# nEVR windows: 6.2.0\n", "https://h/m").unwrap();
-        assert_eq!(pc.nevr_release("quest"), None);
     }
 
     #[test]

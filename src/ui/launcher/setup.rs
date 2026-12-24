@@ -9,7 +9,6 @@ use super::{Dashboard, JobKind, JobResult, Msg, Res, H, W};
 use crate::core::error::UiError;
 use crate::core::launcher::catalog::VersionEntry;
 use crate::core::launcher::launch;
-use crate::core::launcher::quest as quest_core;
 use crate::core::launcher::relay;
 use crate::core::launcher::store::{InstalledVersion, PackServer, RelayAccount, Runtime, Target};
 use crate::core::launcher::versions::Step;
@@ -28,7 +27,6 @@ pub(super) const EVENT_JOB: &str = "event-build";
 /// Putting Echo VR into SteamVR's library (or taking it out) on its own.
 pub(super) const LIBRARY_JOB: &str = "steamvr-library";
 pub(super) const CONSENT_KEY: &str = "admin-consent";
-pub(super) const QUEST_JOB: &str = "quest";
 /// A card over the whole window.
 #[derive(Clone)]
 pub(super) enum Overlay {
@@ -100,7 +98,6 @@ pub(super) struct InstallAsk {
 #[derive(Clone)]
 pub(super) enum InstallFor {
     Pc(Box<VersionEntry>),
-    Quest,
 }
 
 /// Asks before installing `e` on this PC: how you play, prefilled with your last answer.
@@ -132,17 +129,6 @@ fn offers_copy(d: &Dashboard, e: &VersionEntry) -> bool {
     e.publisher_lock.is_none() && e.exe.is_none() && d.state.installed_from(&e.id).is_none()
 }
 
-/// Asks before installing on the Quest.
-pub(super) fn ask_quest_install(d: &mut Dashboard) {
-    d.overlay = Some(Overlay::Install(Box::new(InstallAsk {
-        target: InstallFor::Quest,
-        runtime: d.state.profile.runtime,
-        copy: None,
-        use_copy: false,
-        copy_decided: false,
-    })));
-}
-
 /// Installs as the Install card was answered: keeps the answers, then installs.
 fn confirm_install(d: &mut Dashboard, ctx: &egui::Context, ask: InstallAsk) {
     match ask.target {
@@ -167,11 +153,6 @@ fn confirm_install(d: &mut Dashboard, ctx: &egui::Context, ask: InstallAsk) {
                 Some(v) => super::versions::reinstall(d, ctx, *e, v),
                 None => super::versions::install(d, ctx, *e),
             }
-        }
-        // Echo VR already in the main profile: Reinstall, a clean install of it.
-        InstallFor::Quest => {
-            let reinstall = d.quest_info.as_ref().is_some_and(|i| i.installed);
-            quest_install(d, ctx, reinstall)
         }
     }
 }
@@ -310,8 +291,8 @@ pub(super) fn event_build(d: &mut Dashboard, ctx: &egui::Context, v: &InstalledV
     );
 }
 
-/// Sets the live build `v` up for the EchoRelay server a plugin chose (EchoLoader and
-/// EchoRelay's patch in nEVR's place), before its PLAY.
+/// Sets the live build `v` up for the EchoRelay server a plugin chose (EchoLoader 2 and
+/// EchoRelay's patch), before its PLAY.
 pub(super) fn live_relay(d: &mut Dashboard, ctx: &egui::Context, v: &InstalledVersion) {
     let v = v.clone();
     d.start_job(
@@ -321,7 +302,7 @@ pub(super) fn live_relay(d: &mut Dashboard, ctx: &egui::Context, v: &InstalledVe
         vec![Res::Relay, Res::Version(v.id.clone())],
         &format!("Setting up {} for EchoRelay", v.name),
         "Adding EchoLoader and EchoRelay's patch...",
-        move |cancel, on| match relay::set_up_live(&v, cancel, on) {
+        move |cancel, on| match relay::ensure_live_loader(&v, true, cancel, on) {
             Ok(()) => JobResult::LiveRelayReady,
             Err(e) => job_err(e, "Couldn't set up EchoRelay"),
         },
@@ -761,61 +742,6 @@ pub(super) fn linux_setup(d: &mut Dashboard, ctx: &egui::Context) {
     );
 }
 
-/// Gets GE-Proton for the game servers alone (the Server host's Doctor). The servers run
-/// through it without Steam, each in a Wine prefix of its own, so unlike [`linux_setup`]
-/// this needs no Steam and leaves EchoXR and the game's prefix to PLAY. `done` runs once it
-/// ended either way (the Doctor checks again then); a second click while it runs only
-/// waits for it.
-pub(super) fn linux_server_setup(
-    d: &mut Dashboard,
-    ctx: &egui::Context,
-    done: impl FnOnce() + Send + 'static,
-) {
-    use crate::core::linux::echoxr;
-    if d.jobs.contains_key(LINUX_JOB) {
-        d.notify("GE-Proton is still being set up: the Doctor checks again once it is done");
-        return done();
-    }
-    d.start_job(
-        ctx,
-        JobKind::Revive,
-        LINUX_JOB,
-        vec![Res::Vr],
-        "Getting GE-Proton for the servers",
-        "Preparing...",
-        move |cancel, on| {
-            let r = echoxr::fetch_proton(cancel, on);
-            done();
-            match r {
-                Ok(()) => JobResult::ServersLinuxReady,
-                Err(e) => job_err(e, "Couldn't get GE-Proton for the servers"),
-            }
-        },
-    );
-}
-
-/// Puts the Quest release the launcher channel offers onto the headset, or updates it;
-/// `reinstall` installs it again (clean) even when it is there.
-pub(super) fn quest_install(d: &mut Dashboard, ctx: &egui::Context, reinstall: bool) {
-    let installed = d.quest_info.as_ref().is_some_and(|i| i.installed);
-    d.start_job(
-        ctx,
-        JobKind::QuestInstall,
-        QUEST_JOB,
-        vec![Res::Quest],
-        match (reinstall, installed) {
-            (true, _) => "Reinstalling Echo VR on your Quest",
-            (false, true) => "Updating Echo VR on your Quest",
-            (false, false) => "Installing Echo VR on your Quest",
-        },
-        "Checking nEVR's release...",
-        move |cancel, on| match quest_core::install(cancel, reinstall, on) {
-            Ok(outcome) => JobResult::Quest(outcome),
-            Err(e) => job_err(e, "Couldn't install"),
-        },
-    );
-}
-
 // ---- overlay cards ----
 
 pub(super) fn draw_overlay(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
@@ -961,46 +887,40 @@ fn card_buttons(
     (go && !cancel, cancel)
 }
 
-/// Before an install: how you play and where it goes (PC), or what goes onto the Quest.
-/// Prefilled with your last answers.
+/// Before an install: how you play and where it goes (PC). Prefilled with your last answers.
 fn install_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
     let offered = runtimes(d);
     let library = d.state.library.clone();
-    // Already there (its files gone, or another build on the headset): a reinstall, in
-    // the version's own folder.
+    // Already there (its files gone): a reinstall, in the version's own folder.
     let installed = match &d.overlay {
-        Some(Overlay::Install(ask)) => match &ask.target {
-            InstallFor::Pc(e) => d.state.installed_from(&e.id).cloned(),
-            InstallFor::Quest => None,
-        },
+        Some(Overlay::Install(ask)) => {
+            let InstallFor::Pc(e) = &ask.target;
+            d.state.installed_from(&e.id).cloned()
+        }
         _ => None,
     };
-    let reinstall = installed.is_some()
-        || matches!(&d.overlay, Some(Overlay::Install(ask)) if matches!(ask.target, InstallFor::Quest))
-            && d.quest_info.as_ref().is_some_and(|i| i.installed);
-    // Only a job on this build (or the headset) holds it up.
+    let reinstall = installed.is_some();
+    // Only a job on this build holds it up.
     let busy = match &d.overlay {
-        Some(Overlay::Install(ask)) => match &ask.target {
-            InstallFor::Pc(e) => {
-                let id = installed.as_ref().map_or(e.id.clone(), |v| v.id.clone());
-                let mut res = vec![Res::Version(id)];
-                if e.publisher_lock.is_some() {
-                    res.push(Res::Relay);
-                }
-                d.busy_with(&res)
+        Some(Overlay::Install(ask)) => {
+            let InstallFor::Pc(e) = &ask.target;
+            let id = installed.as_ref().map_or(e.id.clone(), |v| v.id.clone());
+            let mut res = vec![Res::Version(id)];
+            if e.publisher_lock.is_some() {
+                res.push(Res::Relay);
             }
-            InstallFor::Quest => d.busy_with(&[Res::Quest]),
-        },
+            d.busy_with(&res)
+        }
         _ => None,
     };
     let verb = if reinstall { "Reinstall" } else { "Install" };
     // A copy found on this PC meanwhile (the search runs in the background) is offered
     // until one is chosen or turned down.
     let look = match &d.overlay {
-        Some(Overlay::Install(ask)) => match &ask.target {
-            InstallFor::Pc(e) => ask.copy.is_none() && !ask.copy_decided && offers_copy(d, e),
-            InstallFor::Quest => false,
-        },
+        Some(Overlay::Install(ask)) => {
+            let InstallFor::Pc(e) = &ask.target;
+            ask.copy.is_none() && !ask.copy_decided && offers_copy(d, e)
+        }
         _ => false,
     };
     let found = look
@@ -1015,25 +935,18 @@ fn install_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
         ask.copy = Some(copy);
     }
     let use_copy = ask.use_copy && ask.copy.is_some();
-    let (title, root) = match &ask.target {
-        InstallFor::Pc(e) => (
-            format!("{verb} {}", e.name),
-            Some(installed.as_ref().map_or_else(
-                || crate::core::launcher::versions::root_for(&library, &e.id),
-                |v| v.root.clone(),
-            )),
-        ),
-        InstallFor::Quest => (format!("{verb} Echo VR on your Quest"), None),
-    };
-    let quest = root.is_none();
+    let InstallFor::Pc(e) = &ask.target;
+    let title = format!("{verb} {}", e.name);
+    let root = installed.as_ref().map_or_else(
+        || crate::core::launcher::versions::root_for(&library, &e.id),
+        |v| v.root.clone(),
+    );
     // An event build always starts in VR.
-    let event = matches!(&ask.target, InstallFor::Pc(e) if e.publisher_lock.is_some());
+    let event = e.publisher_lock.is_some();
     let offered: Vec<Runtime> = offered
         .into_iter()
         .filter(|rt| !(event && *rt == Runtime::Flat))
         .collect();
-    // Host-only mode: nobody plays here, so the card doesn't ask how.
-    let for_servers = d.state.host_only && !quest && !event;
     let (w, pad, gap) = (dz(1100.0), dz(30.0), dz(16.0));
     let inner = w - 2.0 * pad;
     let (q_h, runtime_h, place_h) = (dz(40.0), dz(130.0), dz(50.0));
@@ -1046,33 +959,9 @@ fn install_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
     } else {
         0.0
     };
-    // The headset's profiles, when it has more than one: Echo VR goes into the main one.
-    let profiles = if quest {
-        d.quest_info
-            .as_ref()
-            .map(|i| i.profiles.clone())
-            .filter(|p| p.len() > 1)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let profile_h = dz(100.0);
-    let quest_note = quest_note(reinstall, d.quest_info.as_ref());
-    if quest {
-        h += text_height(k, &quest_note, inner) + dz(24.0);
-        if !profiles.is_empty() {
-            h += q_h + profile_h + dz(24.0);
-        }
-    } else {
-        h += if for_servers {
-            text_height(k, SERVERS_NOTE, inner)
-        } else {
-            q_h + runtime_h
-        };
-        h += dz(24.0) + place_h + dz(24.0);
-        if ask.copy.is_some() && !use_copy && !reinstall {
-            h += found_h;
-        }
+    h += q_h + runtime_h + dz(24.0) + place_h + dz(24.0);
+    if ask.copy.is_some() && !use_copy && !reinstall {
+        h += found_h;
     }
     let h = dz(46.0) + 2.0 * pad + h + BTN_H;
     let (x, mut y, cw, bottom) = card(k, w, h, &title);
@@ -1083,128 +972,88 @@ fn install_card(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context) {
 
     let mut change = false;
     let mut choose = false;
-    if let Some(root) = &root {
-        if for_servers {
-            y += k.caps_text(x, y, cw, SERVERS_NOTE, 17.0, design::BODY, dz(PARA));
-        } else {
-            question(k, x, y, cw, "How do you play Echo VR?");
-            y += q_h;
-            let n = offered.len() as f32;
-            let rw = (cw - (n - 1.0) * gap) / n;
-            for (i, rt) in offered.iter().enumerate() {
-                let rx = x + i as f32 * (rw + gap);
-                let on = ask.runtime == *rt;
-                if k.tile(
-                    &format!("install-runtime-{i}"),
-                    rx,
-                    y,
-                    rw,
-                    runtime_h,
-                    runtime_label(*rt),
-                    runtime_note(*rt),
-                    on,
-                )
-                .clicked
-                {
-                    ask.runtime = *rt;
-                }
-            }
-            y += runtime_h;
+    question(k, x, y, cw, "How do you play Echo VR?");
+    y += q_h;
+    let n = offered.len() as f32;
+    let rw = (cw - (n - 1.0) * gap) / n;
+    for (i, rt) in offered.iter().enumerate() {
+        let rx = x + i as f32 * (rw + gap);
+        let on = ask.runtime == *rt;
+        if k.tile(
+            &format!("install-runtime-{i}"),
+            rx,
+            y,
+            rw,
+            runtime_h,
+            runtime_label(*rt),
+            runtime_note(*rt),
+            on,
+        )
+        .clicked
+        {
+            ask.runtime = *rt;
         }
-        y += dz(24.0);
-        let (caption, path) = match &ask.copy {
-            Some(copy) if use_copy => ("Echo VR is in", copy.as_str()),
-            _ if reinstall => ("Its folder", root.as_str()),
-            _ => ("Install location", root.as_str()),
+    }
+    y += runtime_h + dz(24.0);
+    let (caption, path) = match &ask.copy {
+        Some(copy) if use_copy => ("Echo VR is in", copy.as_str()),
+        _ if reinstall => ("Its folder", root.as_str()),
+        _ => ("Install location", root.as_str()),
+    };
+    let cap = k.caption(x, y, caption);
+    // A reinstall stays in the version's folder: nothing to change.
+    if !use_copy && !reinstall {
+        let change_tip = "Install into another folder (your library)";
+        change = k
+            .link(
+                "install-change",
+                x + cap.width() + dz(14.0),
+                y - dz(2.0),
+                "Change",
+                14.0,
+                change_tip,
+            )
+            .clicked;
+    }
+    // One choice on this line: the copy found on this PC, or downloading (the
+    // location's own); without a copy found, an echovr.exe of your own.
+    if !reinstall {
+        let (text, tip) = match (&ask.copy, use_copy) {
+            (Some(_), true) => (
+                "Download it instead",
+                "Download Echo VR into your library instead of using this copy",
+            ),
+            (Some(_), false) => (
+                "Use the copy on this PC",
+                "Echo VR is already on this PC: add it instead of downloading it again",
+            ),
+            (None, _) => (
+                "Already have it? Choose echovr.exe",
+                "Use an Echo VR that is already on this PC: choose its echovr.exe",
+            ),
         };
-        let cap = k.caption(x, y, caption);
-        // A reinstall stays in the version's folder: nothing to change.
-        if !use_copy && !reinstall {
-            let change_tip = "Install into another folder (your library)";
-            change = k
-                .link(
-                    "install-change",
-                    x + cap.width() + dz(14.0),
-                    y - dz(2.0),
-                    "Change",
-                    14.0,
-                    change_tip,
-                )
-                .clicked;
-        }
-        // One choice on this line: the copy found on this PC, or downloading (the
-        // location's own); without a copy found, an echovr.exe of your own.
-        if !reinstall {
-            let (text, tip) = match (&ask.copy, use_copy) {
-                (Some(_), true) => (
-                    "Download it instead",
-                    "Download Echo VR into your library instead of using this copy",
-                ),
-                (Some(_), false) => (
-                    "Use the copy on this PC",
-                    "Echo VR is already on this PC: add it instead of downloading it again",
-                ),
-                (None, _) => (
-                    "Already have it? Choose echovr.exe",
-                    "Use an Echo VR that is already on this PC: choose its echovr.exe",
-                ),
-            };
-            let lw = k.link_width(text, 14.0);
-            if k.link("install-choose", x + cw - lw, y - dz(2.0), text, 14.0, tip)
-                .clicked
-            {
-                match &ask.copy {
-                    Some(_) => {
-                        ask.use_copy = !use_copy;
-                        ask.copy_decided = true;
-                    }
-                    None => choose = true,
+        let lw = k.link_width(text, 14.0);
+        if k.link("install-choose", x + cw - lw, y - dz(2.0), text, 14.0, tip)
+            .clicked
+        {
+            match &ask.copy {
+                Some(_) => {
+                    ask.use_copy = !use_copy;
+                    ask.copy_decided = true;
                 }
+                None => choose = true,
             }
         }
-        let path = super::install::myriad(k, path, design::myriad(18.0), design::TEXT, cw, true);
-        k.put(x, y + dz(24.0), path);
-        if let (Some(copy), false, false) = (&ask.copy, use_copy, reinstall) {
-            let line = format!("Echo VR is already on this PC: {copy}");
-            let g = super::install::myriad(k, &line, design::myriad(15.0), design::GREY, cw, true);
-            k.put(x, y + dz(50.0), g);
-        }
-    } else {
-        if !profiles.is_empty() {
-            question(k, x, y, cw, "Which profile on your Quest?");
-            y += q_h;
-            let n = profiles.len().min(4) as f32;
-            let pw = (cw - (n - 1.0) * gap) / n;
-            for (i, p) in profiles.iter().take(4).enumerate() {
-                let note = match (p.is_main(), p.echo) {
-                    (true, _) => "Echo VR goes here",
-                    (false, true) => "Echo VR is here: it is taken off",
-                    (false, false) => "The game data can't go here",
-                };
-                k.tile_off(
-                    &format!("install-profile-{i}"),
-                    x + i as f32 * (pw + gap),
-                    y,
-                    pw,
-                    profile_h,
-                    &p.name,
-                    note,
-                    p.is_main(),
-                    (!p.is_main()).then_some(
-                        "Your Quest lets this PC copy the game data only into its main profile",
-                    ),
-                );
-            }
-            y += profile_h + dz(24.0);
-        }
-        k.caps_text(x, y, cw, &quest_note, 17.0, design::BODY, dz(PARA));
+    }
+    let path = super::install::myriad(k, path, design::myriad(18.0), design::TEXT, cw, true);
+    k.put(x, y + dz(24.0), path);
+    if let (Some(copy), false, false) = (&ask.copy, use_copy, reinstall) {
+        let line = format!("Echo VR is already on this PC: {copy}");
+        let g = super::install::myriad(k, &line, design::myriad(15.0), design::GREY, cw, true);
+        k.put(x, y + dz(50.0), g);
     }
 
     let tip = match () {
-        _ if quest && reinstall => {
-            "Take Echo VR off your Quest and install nEVR's build again, with the game data"
-        }
-        _ if quest => "Download nEVR's Echo VR and install it on your Quest",
         _ if event && use_copy => {
             "Check this copy against the event build's checksums, add it and EchoRelay's patch"
         }
@@ -1363,7 +1212,7 @@ fn pack_server_card(d: &mut Dashboard, k: &mut Kit) {
     // The address and its key; then your account there.
     let typed = server.address.trim().to_string();
     let bad_address =
-        !typed.is_empty() && crate::core::launcher::nevr::socket_uri(&typed, "").is_none();
+        !typed.is_empty() && crate::core::launcher::mods::socket_uri(&typed, "").is_none();
     k.caption(x, y, "Address");
     k.caption(x + fw + gap, y, "Server key");
     k.field(
@@ -1454,27 +1303,4 @@ fn pack_server_card(d: &mut Dashboard, k: &mut Kit) {
 
 const PACK_SERVER_NOTE: &str = "While {name} is on, Echo VR plays on this server instead of EchoVRCE: you sign in, find matches and play there, with the others who have {name}. Its host gives you the address and its key. Leave the address empty to play on EchoVRCE.\n\nYour account there is a Discord ID and a password. The password goes into the game's config in plain text: don't reuse a real one.";
 const RELAY_NOTE: &str = "Event builds play on the community's classic lobbies server ({server}). Pick a display name and a password: your first login locks the account to that password, and it works in every event build.\n\nDon't reuse a real password: it is sent without encryption.";
-/// What the Install card says in host-only mode, where it asks nothing about playing.
-const SERVERS_NOTE: &str = "For the game servers on this PC (host-only mode): no headset or VR software is needed. The Server host runs this Echo VR with nEVR.";
 const EVENT_NOTE: &str = "An event build: it plays on the community's classic lobbies server, with EchoRelay's patch instead of the licence check. You pick your account there when you first play it.";
-/// What the Quest's Install card says: the install, and for a reinstall, or Echo VR in
-/// another profile, what is taken off first.
-fn quest_note(reinstall: bool, info: Option<&crate::core::launcher::quest::QuestInfo>) -> String {
-    let main = info.and_then(|i| i.main_profile()).map_or_else(
-        || "the main profile".to_string(),
-        |n| format!("the profile \"{n}\""),
-    );
-    let mut note = QUEST_NOTE.replace("{main}", &main);
-    if reinstall {
-        note.push_str("\n\nReinstall takes Echo VR off the headset first, with its game data and sign-in (your settings stay), then installs it again.");
-    } else if let Some(p) = info.and_then(|i| i.elsewhere()) {
-        note.push_str(&format!(
-            "\n\nEcho VR in the profile \"{}\" is taken off first, with its sign-in.",
-            p.name
-        ));
-    }
-    note
-}
-
-/// The Install card's text for the Quest (`{main}`: the profile it goes into).
-const QUEST_NOTE: &str = "Echo VR on your Quest is nEVR's build, the same for every player, checked against nEVR's signed release. It goes on over USB or Wi-Fi into {main}, with the game data when the headset doesn't have it yet.\n\nAnother Echo VR build on the headset is updated to nEVR's: your in-game settings stay.";

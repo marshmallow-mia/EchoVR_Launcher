@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod core;
 mod ui;
@@ -28,7 +28,7 @@ fn main() {
         std::process::exit(ui::tray::main());
     }
 
-    // The game servers' supervisor (the Server host plugin's page starts it): no window.
+    // The Echo-RS game server supervisor (started from the Rust Server Host plugin): no window.
     if args.get(1).map(String::as_str) == Some(core::server_host::FLAG) {
         core::log::init("server-host.log");
         std::process::exit(core::server_host::supervisor::main());
@@ -54,9 +54,9 @@ fn main() {
 
     core::log::init("EchoVR_Launcher.log");
     core::linux::log_desktop_env(desktop_fix.as_deref());
-    // nEVR 6.0 on: each version's runtime and mods out of its game folder, once.
-    let state = core::launcher::store::LauncherState::load();
-    core::launcher::home::move_all(&state);
+    // One-time cleanup of leftover nEVR files from existing installs and launcher storage.
+    let mut state = core::launcher::store::LauncherState::load();
+    core::launcher::mods::purge_nevr_all_once(&mut state);
     core::launcher::versions::restore_pnsovr(&state);
     core::launcher::self_update::clean_up();
     let result = ui::run();

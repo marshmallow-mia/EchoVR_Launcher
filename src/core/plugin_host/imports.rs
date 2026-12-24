@@ -382,51 +382,37 @@ impl game::Host for HostState {
 impl server_host::Host for HostState {
     fn call(&mut self, op: String, args: String) -> Result<String, String> {
         self.services_allowed("server-host")?;
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        super::services::call(&op, &args).map(|v| v.to_string())
+        let secrets = self
+            .shared
+            .lock()
+            .map(|s| s.secrets.clone())
+            .unwrap_or_default();
+        super::server_host_service::call(&op, &args, &secrets, self.clicked_now())
     }
 
     fn start(&mut self, op: String, args: String) -> Result<u32, String> {
         self.services_allowed("server-host")?;
-        if !super::services::STARTS.contains(&op.as_str()) {
-            return Err(format!("no operation {op:?}"));
-        }
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         let ticket = self.ticket();
-        self.send(Out::Service { ticket, op, args });
+        let own = self.own.clone();
+        std::thread::spawn(move || {
+            let result = super::server_host_service::run_async(&op, &args);
+            let _ = own.send(super::Cmd::Event(UiEvent::ServiceDone(ticket, result)));
+        });
         Ok(ticket)
     }
 
-    fn console(&mut self, server: String) -> Result<u32, String> {
+    fn console(&mut self, _server: String) -> Result<u32, String> {
         self.services_allowed("server-host")?;
-        if !crate::core::server_host::Config::load()
-            .servers
-            .iter()
-            .any(|s| s.name == server)
-        {
-            return Err(format!("no server {server:?}"));
-        }
-        if let Some((log, _)) = self.logs.iter().find(|(_, s)| **s == server) {
-            return Ok(*log);
-        }
-        let log = self.ticket();
-        self.logs.insert(log, server.clone());
-        self.send(Out::OpenLog { log, server });
-        Ok(log)
+        Ok(super::server_host_service::open_console())
     }
 
-    fn console_copy(&mut self, log: u32, filter: String) -> Result<(), String> {
+    fn console_copy(&mut self, _log: u32, filter: String) -> Result<(), String> {
         self.services_allowed("server-host")?;
-        if !self.logs.contains_key(&log) {
-            return Err("no such console".into());
-        }
         if !self.clicked_now() {
             return Err("only right after a click on its page".into());
         }
-        self.send(Out::CopyLog {
-            log,
-            filter: cut(&filter, 200),
-        });
+        let text = super::server_host_service::console_lines(&filter).join("\n");
+        self.send(Out::Copy(cut(&text, 1 << 20)));
         Ok(())
     }
 }

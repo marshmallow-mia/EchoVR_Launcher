@@ -7,19 +7,14 @@
 //!
 //! Signed in, the page shows the site (Windows, macOS), signed in too: with a second
 //! session linked for it once per account, which the site then keeps renewing itself.
-//! The game gets one of its own the same way ([`GameSignIn`]): nEVR then never asks in
-//! the browser.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::notices::{Action, Notice};
 use super::{hero, panel, setup, Dashboard, Page};
 use crate::core::echovrce::{self as vrce, Account, DeviceCode, Poll, Tokens};
-use crate::core::launcher::game_sign_in;
-use crate::core::launcher::nevr;
-use crate::core::launcher::store::InstalledVersion;
 use crate::ui::design::{self, dz, Dr};
 use crate::ui::kit::Kit;
 use crate::ui::parts::Worker;
@@ -34,8 +29,6 @@ const CHECK_GAP: Duration = Duration::from_secs(60);
 /// A computer clock off by this much is told on the status bar (sessions are timed by
 /// EchoVRCE's clock anyway; the game may not be).
 const CLOCK_TELL_S: i64 = 300;
-/// After the game's sign-in couldn't be given: when to try again.
-const RETRY_GAME_SIGN_IN: Duration = Duration::from_secs(3600);
 /// After EchoVRCE didn't answer: when to try again.
 const RETRY_AFTER: Duration = Duration::from_secs(120);
 /// How often a sign-in code is asked about.
@@ -146,11 +139,8 @@ impl Vrce {
         if !self.loaded {
             self.loaded = true;
             self.busy = true;
-            self.worker.spawn(ctx, |tx| {
-                // A tray or `--play` renewing it: the session it keeps, not the one before.
-                game_sign_in::wait_for_renewal(Duration::from_secs(15));
-                tx.send(Msg::Loaded(vrce::store::load()))
-            });
+            self.worker
+                .spawn(ctx, |tx| tx.send(Msg::Loaded(vrce::store::load())));
         }
         let mut notice = None;
         for m in self.worker.drain() {
@@ -515,93 +505,6 @@ impl Vrce {
     }
 }
 
-/// The game's own EchoVRCE sign-in (nEVR's `_local/.credentials.json`), for the account the
-/// launcher is signed in with: each live version with nEVR that has no good one for it
-/// gets a session linked for it (a device of the account, so the game's and the launcher's
-/// refresh tokens never rotate each other out). Checked every ten minutes; signing out
-/// takes them away.
-#[derive(Default)]
-pub(super) struct GameSignIn {
-    /// Whether every version that needed a sign-in got one.
-    worker: Worker<bool>,
-    busy: bool,
-    account: Option<String>,
-    next: Option<Instant>,
-    /// Counts sign-outs: a sign-in linked across one isn't written (held while one is).
-    era: Arc<Mutex<u64>>,
-}
-
-impl GameSignIn {
-    pub(super) fn tick(
-        &mut self,
-        ctx: &egui::Context,
-        session: Option<(Tokens, Account)>,
-        versions: &[InstalledVersion],
-        demo: bool,
-    ) {
-        if demo {
-            return;
-        }
-        for all_good in self.worker.drain() {
-            self.busy = false;
-            // A sign-in that couldn't be written or linked: each try links another device
-            // of the account, so wait longer before the next.
-            if !all_good {
-                self.next = Some(Instant::now() + RETRY_GAME_SIGN_IN);
-            }
-        }
-        let id = session.as_ref().map(|(_, a)| a.id.clone());
-        if self.account != id {
-            // Another account (or none): look again now. A session that ended keeps the
-            // game's sign-in; only signing out takes it away.
-            self.account = id;
-            self.next = None;
-        }
-        let Some((tokens, account)) = session else {
-            return;
-        };
-        if self.busy || self.next.is_some_and(|t| Instant::now() < t) {
-            return;
-        }
-        self.busy = true;
-        self.next = Some(Instant::now() + CHECK_EVERY);
-        let live: Vec<InstalledVersion> = versions
-            .iter()
-            .filter(|v| v.publisher_lock.is_none() && v.present())
-            .cloned()
-            .collect();
-        let era = self.era.clone();
-        let mine = *lock(&era);
-        self.worker.spawn(ctx, move |tx| {
-            // Held while a sign-in is written: a sign-out waits for it, and one before
-            // stops the rest.
-            let all_good = game_sign_in::renew(&tokens, &account, &live, || {
-                let held = lock(&era);
-                (*held == mine).then_some(held)
-            });
-            tx.send(all_good);
-        });
-    }
-
-    /// Signing out: the games' sign-ins for `account` go too.
-    pub(super) fn signed_out(
-        &mut self,
-        ctx: &egui::Context,
-        account: &str,
-        versions: &[InstalledVersion],
-    ) {
-        let (account, versions) = (account.to_string(), versions.to_vec());
-        self.account = None;
-        // After a write under way: it finishes first, and later ones see the new era.
-        *lock(&self.era) += 1;
-        self.worker.spawn(ctx, move |_| {
-            for v in &versions {
-                nevr::forget_login(v, &account);
-            }
-        });
-    }
-}
-
 /// When to check `tokens` next: every ten minutes, and before the session gets too close
 /// to running out to be renewed (by EchoVRCE's clock), but not sooner than [`CHECK_GAP`].
 fn next_check(tokens: Option<&Tokens>) -> Instant {
@@ -613,10 +516,6 @@ fn next_check(tokens: Option<&Tokens>) -> Instant {
             Duration::from_secs(s).clamp(CHECK_GAP, CHECK_EVERY)
         });
     Instant::now() + until_due
-}
-
-fn lock(era: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
-    era.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// What the status bar says about a computer clock that is `off` ("4 h 0 min ahead").
@@ -914,9 +813,6 @@ pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context) {
 
 /// Signs out here, on EchoVRCE, and in the site inside the window.
 fn sign_out(d: &mut Dashboard, ctx: &egui::Context) {
-    if let Some(a) = &d.vrce.account {
-        d.game_sign_in.signed_out(ctx, &a.id, &d.state.versions);
-    }
     d.web.run(&vrce::site_sign_in_script("", None));
     d.web.close();
     d.state.vrce_site_account = None;

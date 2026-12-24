@@ -37,8 +37,6 @@ const ROW_GAP: f32 = 10.0;
 const REMOVE_KEY: &str = "plugins-remove";
 /// "Play on another server?" (a plugin's `server` step).
 const SERVER_KEY: &str = "plugins-server";
-/// "Set up a game server?" (a plugin's `host` step).
-const HOST_KEY: &str = "plugins-host";
 /// "Get <plugin>?" / "Update <plugin>?": what it can do (that it couldn't before).
 const CONSENT_KEY: &str = "plugins-consent";
 /// "Allow <plugin>?": a changed or hand-copied plugin's page.
@@ -60,8 +58,6 @@ pub(super) struct PluginsUi {
     started: bool,
     /// The installed plugins were read at least once (`list` is what is there).
     listed: bool,
-    /// Host-only mode already asked to get (or turned on) the Server host this run.
-    pub(super) host_only_asked: bool,
     /// The library, scrolled (logical pixels), and which plugins it shows.
     library_scroll: f32,
     filter: Filter,
@@ -80,8 +76,6 @@ pub(super) struct PluginsUi {
     /// The server a plugin's `server` step asked to play on (its id, the server), while the
     /// question is up.
     server_asked: Option<(String, GameServer)>,
-    /// The game server setup a plugin's `host` step asked to write, while the question is up.
-    host_asked: Option<HostAsked>,
     /// A plugin downloaded and waiting for the player to allow what it can do (and what
     /// to say once it is in place).
     staged: Option<(core::Staged, String)>,
@@ -103,15 +97,6 @@ pub(super) struct PluginsUi {
     pub(super) code: HashMap<String, super::plugin_ui::CodeView>,
     /// A schema 2 plugin's `set-server` waiting for the player's answer: (its id, ticket).
     pub(super) server_ticket: Option<(String, u32)>,
-}
-
-/// A `host` step waiting for the player's yes.
-struct HostAsked {
-    plugin: String,
-    host: crate::core::launcher::host::Host,
-    version: crate::core::launcher::store::InstalledVersion,
-    /// Where what it wrote goes (`save`).
-    save: String,
 }
 
 /// What a plugin page's settings blocks asked.
@@ -266,7 +251,7 @@ pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
                         );
                     }
                     d.save();
-                    back_to_nevr(d);
+                    back_to_default_server(d);
                     d.notify_next_start("Echo VR plays on EchoVRCE again from its next start");
                 }
             }
@@ -310,7 +295,6 @@ pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
         }
     }
     consent_answers(d, ctx);
-    host_only_wants_server_host(d, ctx);
     if let Some(ans) = d.dialogs.take(REMOVE_KEY) {
         if let (true, Some(id)) = (ans.is_yes(), d.plugins.remove_asked.take()) {
             // Got again later, it starts on the rail, and is asked about again.
@@ -353,43 +337,6 @@ pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
             }
         }
     }
-    if let Some(ans) = d.dialogs.take(HOST_KEY) {
-        if let Some(a) = d.plugins.host_asked.take() {
-            let p = d
-                .plugins
-                .list
-                .iter()
-                .find(|p| p.page.id == a.plugin)
-                .cloned();
-            match p {
-                Some(p) if ans.is_yes() => {
-                    match crate::core::launcher::host::write(&a.version, &a.host) {
-                        Ok(written) => {
-                            tracing::info!(
-                                "plugin {}: a game server's setup in {} (the player said yes)",
-                                a.plugin,
-                                written.dir.display()
-                            );
-                            if !a.save.is_empty() {
-                                set_bound(d, &p, &a.save, written.to_value());
-                            }
-                            if let Some(r) = d
-                                .plugins
-                                .views
-                                .get_mut(&a.plugin)
-                                .and_then(|v| v.runner.as_mut())
-                            {
-                                r.waiting = false;
-                            }
-                            advance(d, ctx, &p);
-                        }
-                        Err(e) => fail(d, &a.plugin, format!("{e:#}")),
-                    }
-                }
-                _ => fail(d, &a.plugin, "The game server wasn't set up.".into()),
-            }
-        }
-    }
     // The shown plugin page's data, when due.
     if let Page::Plugin(i) = d.page {
         if let Some(p) = d.plugins.list.get(i as usize).cloned() {
@@ -426,7 +373,7 @@ fn set_server(d: &mut Dashboard, id: &str, server: GameServer) {
     d.state.game_server = Some(server);
     d.save();
     if to_nakama {
-        back_to_nevr(d);
+        back_to_default_server(d);
     }
     d.notify_next_start("Echo VR's server changed: from its next start");
 }
@@ -765,73 +712,6 @@ fn advance(d: &mut Dashboard, ctx: &egui::Context, p: &Installed) {
                     }
                 }
             }
-            Step::Host {
-                fields,
-                mods,
-                version,
-                save,
-            } => {
-                let field = |k: &str| fields.get(k).map(|t| pp::render(t, &c)).unwrap_or_default();
-                let host = crate::core::launcher::host::Host {
-                    folder: field("folder").trim().to_string(),
-                    socket_uri: field("socket_uri"),
-                    serverdb_uri: field("serverdb_uri"),
-                    http_uri: field("http_uri"),
-                    http_key: field("http_key"),
-                    server_key: field("server_key"),
-                    discord_id: field("discord_id"),
-                    password: field("password"),
-                    regions: field("regions"),
-                    guilds: field("guilds"),
-                    port: field("port"),
-                    mods,
-                };
-                let name = pp::render(&version, &c);
-                let v = if name.trim().is_empty() {
-                    match d.state.target(None, |v| v.present()) {
-                        crate::core::launcher::store::Target::Installed(v)
-                            if v.publisher_lock.is_none() =>
-                        {
-                            Some(v)
-                        }
-                        _ => d
-                            .state
-                            .versions
-                            .iter()
-                            .find(|v| v.publisher_lock.is_none() && v.present())
-                            .cloned(),
-                    }
-                } else {
-                    core::version_for(&d.state, name.trim())
-                        .and_then(|vid| d.state.version(&vid).cloned())
-                };
-                let Some(v) = v else {
-                    return fail(
-                        d,
-                        &id,
-                        "Install the live build first: a game server runs from it.".into(),
-                    );
-                };
-                // It writes a server account into the game's folder: the player says yes first.
-                let message = host_question(&p.page.name, &v.name, &host);
-                if let Some(r) = d.plugins.views.get_mut(&id).and_then(|v| v.runner.as_mut()) {
-                    r.waiting = true;
-                }
-                d.plugins.host_asked = Some(HostAsked {
-                    plugin: id.clone(),
-                    host,
-                    version: v,
-                    save,
-                });
-                d.dialogs.options(
-                    HOST_KEY,
-                    "Set up a game server?",
-                    &message,
-                    crate::ui::dialogs::Icon::Warning,
-                    &["Set it up", "Cancel"],
-                );
-                return;
-            }
             Step::Server {
                 kind,
                 name,
@@ -933,7 +813,7 @@ pub(super) fn propose_server(
                 g.server.address
             );
             d.save();
-            back_to_nevr(d);
+            back_to_default_server(d);
             d.notify_next_start("Echo VR plays on EchoVRCE again from its next start");
         }
         return Ok(false);
@@ -988,10 +868,8 @@ pub(super) fn propose_server(
     Ok(true)
 }
 
-/// The live builds set up for an EchoRelay server get nEVR back now (the next start would
-/// otherwise), unless Echo VR runs from them.
-/// "Back to EchoVRCE and join": the server a plugin chose is let go of, nEVR back in its
-/// place.
+/// "Back to EchoVRCE and join": the server a plugin chose is let go of, restoring the
+/// live build's default server config.
 pub(super) fn back_to_echovrce(d: &mut Dashboard) {
     if let Some(g) = d.state.game_server.take() {
         tracing::info!(
@@ -999,7 +877,7 @@ pub(super) fn back_to_echovrce(d: &mut Dashboard) {
             g.server.address
         );
         d.save();
-        back_to_nevr(d);
+        back_to_default_server(d);
         d.notify("Echo VR plays on EchoVRCE again");
     }
 }
@@ -1012,12 +890,12 @@ pub(super) fn reset_game_server(d: &mut Dashboard) {
             g.server.address
         );
         d.save();
-        back_to_nevr(d);
+        back_to_default_server(d);
         d.notify_next_start("Echo VR plays on EchoVRCE again from its next start");
     }
 }
 
-fn back_to_nevr(d: &mut Dashboard) {
+fn back_to_default_server(d: &mut Dashboard) {
     let local = d.local();
     for v in d
         .state
@@ -1028,39 +906,12 @@ fn back_to_nevr(d: &mut Dashboard) {
         if local.runs(&v.id, &v.root) {
             continue;
         }
-        match relay::leave_live(v) {
-            Ok(true) => tracing::info!("{}: nEVR is back in its place (EchoVRCE again)", v.id),
+        match relay::leave_custom_config(v) {
+            Ok(true) => tracing::info!("{}: restored default server config (EchoVRCE again)", v.id),
             Ok(false) => {}
             Err(e) => tracing::warn!("{}: {e:#}", v.id),
         }
     }
-}
-
-/// Pure: what the player is asked before plugin `plugin` writes a game server's setup into
-/// `version`.
-fn host_question(plugin: &str, version: &str, h: &crate::core::launcher::host::Host) -> String {
-    let folder = if h.folder.is_empty() {
-        "server"
-    } else {
-        &h.folder
-    };
-    let account = if h.discord_id.is_empty() {
-        String::new()
-    } else {
-        format!(", signed in as {}", h.discord_id)
-    };
-    let to = [&h.socket_uri, &h.serverdb_uri]
-        .into_iter()
-        .filter_map(|u| core::origin(&u.replace("ws://", "http://").replace("wss://", "https://")))
-        .map(|o| o.split("://").nth(1).unwrap_or_default().to_string())
-        .next()
-        .map(|o| format!(", registering with {o}"))
-        .unwrap_or_default();
-    format!(
-        "{plugin} wants to set up a game server in {version}: its own setup and a start \
-         script in _local/{folder}{account}{to}. The server runs when you start \
-         that script. Only say yes if you asked {plugin} for this."
-    )
 }
 
 /// Pure: what the player is asked before plugin `plugin` sets the game's server.
@@ -1075,7 +926,7 @@ fn server_question(plugin: &str, s: &GameServer) -> String {
         return format!(
             "{plugin} wants Echo VR to play on {place}, an EchoRelay server, instead of \
              EchoVRCE. From the next start the live build signs in there as {}. On EchoRelay \
-             it starts with EchoLoader in nEVR's place, with the mods that are on; EchoVRCE's \
+             it starts with EchoLoader and EchoRelay's patch, with the mods that are on; EchoVRCE's \
              friends and parties are off there. Only say yes to a server you trust. Back to \
              EchoVRCE: in {plugin}, or remove the plugin.",
             s.display_name
@@ -1439,15 +1290,6 @@ pub(super) fn show_page(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context, i
     }
     if p.page.is_code() {
         return super::plugin_ui::show(d, kit, ctx, &p);
-    }
-    // Server host before 1.0 (a page the launcher drew itself): only the update opens it.
-    if p.page.id == crate::core::server_host::PLUGIN_ID {
-        let text = "This Server host is an old version this launcher can't open: update it on the Plugins page (your servers and their settings stay).";
-        if panel_button(kit, &p, text, "Open Plugins", true) {
-            d.plugins.focus = Some(p.page.id.clone());
-            d.page = Page::Plugins;
-        }
-        return;
     }
     view(d, &p);
     answers(d, &p);
@@ -2727,6 +2569,7 @@ fn icon_named(name: &str) -> Icon {
         "calendar" => Icon::Calendar,
         "globe" => Icon::Globe,
         "controller" => Icon::Controller,
+        "server" => Icon::Server,
         // Not the Mods page's: plugins are the launcher's, mods Echo VR's.
         _ => Icon::Plug,
     }
@@ -3518,50 +3361,6 @@ pub(super) fn update_newest(d: &mut Dashboard, ctx: &egui::Context, id: &str) ->
     }
 }
 
-/// The plugin Host-only mode runs the servers with.
-const SERVER_HOST: &str = "server-host";
-
-/// Host-only mode without the Server host: once a run, it is offered ("Get Server host?",
-/// which says what it can do), or turned on again when it was turned off. Without the
-/// catalogue's entry (offline) it waits for the next catalogue.
-fn host_only_wants_server_host(d: &mut Dashboard, ctx: &egui::Context) {
-    if !d.state.host_only || d.plugins.host_only_asked || !d.plugins.listed {
-        return;
-    }
-    if d.plugins.busy.is_some() || d.plugins.staged.is_some() {
-        return;
-    }
-    if d.plugins.list.iter().any(|p| p.page.id == SERVER_HOST) {
-        d.plugins.host_only_asked = true;
-        // One the signed catalogue turned off stays off.
-        let blocked = d.plugins.list.iter().any(|p| {
-            p.page.id == SERVER_HOST
-                && d.plugins
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|c| c.blocked_reason(&p.page.id, &p.page.version).is_some())
-        });
-        if is_off(d, SERVER_HOST) && !blocked {
-            // It says "Plugin turned on" itself.
-            set_off(d, SERVER_HOST, false);
-        }
-        return;
-    }
-    let Some(e) = d
-        .plugins
-        .catalog
-        .as_ref()
-        .and_then(|c| c.entry(SERVER_HOST))
-        .filter(|e| e.downloadable())
-        .cloned()
-    else {
-        return;
-    };
-    d.plugins.host_only_asked = true;
-    tracing::info!("host-only mode: offering the Server host {}", e.version);
-    get(d, ctx, e, "Server host added");
-}
-
 fn get(d: &mut Dashboard, ctx: &egui::Context, e: core::PluginEntry, done: &str) {
     d.plugins.busy = Some(e.id.clone());
     let done = done.to_string();
@@ -3586,10 +3385,6 @@ fn demo() -> PluginsUi {
     for (text, dev) in [
         (
             include_str!("../../../docs/plugins/game-server/plugin.json"),
-            false,
-        ),
-        (
-            include_str!("../../../docs/plugins/server-host/plugin.json"),
             false,
         ),
         (
@@ -3675,15 +3470,15 @@ pub(super) fn snap_many(d: &mut Dashboard, on: bool) {
     }
     let manifests = [
         include_str!("../../../docs/plugins/game-server/plugin.json"),
-        include_str!("../../../docs/plugins/server-host/plugin.json"),
+        include_str!("../../../docs/plugins/event-lobbies/plugin.json"),
         include_str!("../../../docs/plugins/controllers/plugin.json"),
         include_str!("../../../docs/plugins/game-server/plugin.json"),
         include_str!("../../../docs/plugins/event-lobbies/plugin.json"),
-        include_str!("../../../docs/plugins/server-host/plugin.json"),
+        include_str!("../../../docs/plugins/controllers/plugin.json"),
         include_str!("../../../docs/plugins/controllers/plugin.json"),
         include_str!("../../../docs/plugins/event-lobbies/plugin.json"),
         include_str!("../../../docs/plugins/game-server/plugin.json"),
-        include_str!("../../../docs/plugins/server-host/plugin.json"),
+        include_str!("../../../docs/plugins/event-lobbies/plugin.json"),
     ];
     let renamed = [
         None,
@@ -4032,48 +3827,6 @@ mod tests {
         let (s, _) = d.plugins.staged.as_ref().unwrap();
         let added = s.needs.missing(&needs);
         assert_eq!(added.lines(), ["Talk to stats.example.com"]);
-    }
-
-    #[test]
-    fn host_only_mode_turns_the_server_host_on_once() {
-        let root = tempfile::tempdir().unwrap();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/plugins/server-host");
-        let dst = root.path().join(SERVER_HOST);
-        std::fs::create_dir_all(&dst).unwrap();
-        for f in ["plugin.json", "plugin.wasm"] {
-            std::fs::copy(src.join(f), dst.join(f)).unwrap();
-        }
-        // Snapshot mode: nothing is saved to the real launcher state.
-        let mut d = Dashboard {
-            demo: true,
-            ..Default::default()
-        };
-        let ctx = egui::Context::default();
-        d.plugins.list = core::installed_in(root.path());
-        assert!(d.plugins.list.iter().any(|p| p.page.id == SERVER_HOST));
-        d.state.plugins_off.insert(SERVER_HOST.into());
-
-        // Not in Host-only mode, or before the list is read: nothing.
-        d.plugins.listed = true;
-        host_only_wants_server_host(&mut d, &ctx);
-        d.state.host_only = true;
-        d.plugins.listed = false;
-        host_only_wants_server_host(&mut d, &ctx);
-        assert!(is_off(&d, SERVER_HOST) && !d.plugins.host_only_asked);
-
-        // Host-only mode: turned on again, once a run.
-        d.plugins.listed = true;
-        host_only_wants_server_host(&mut d, &ctx);
-        assert!(!is_off(&d, SERVER_HOST) && d.plugins.host_only_asked);
-        set_off(&mut d, SERVER_HOST, true);
-        host_only_wants_server_host(&mut d, &ctx);
-        assert!(is_off(&d, SERVER_HOST));
-
-        // Not installed, and no catalogue yet (offline): it waits for one.
-        d.plugins.list.clear();
-        d.plugins.host_only_asked = false;
-        host_only_wants_server_host(&mut d, &ctx);
-        assert!(!d.plugins.host_only_asked && d.plugins.busy.is_none());
     }
 
     #[test]

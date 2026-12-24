@@ -74,7 +74,7 @@ impl Part {
             Part::SteamVrLibrary => "Revive's entry for Echo VR. Revive itself stays: uninstall it in Windows' Apps.",
             Part::DesktopShortcuts => "The Echo VR shortcuts the launcher made.",
             Part::LinkHandler => "The launcher stops opening spark:// links.",
-            Part::SignIn => "EchoVRCE's sign-in, and the game's own in each version.",
+            Part::SignIn => "Your EchoVRCE sign-in.",
             Part::LauncherData => "Everything else the launcher keeps, and its tray (with its start at login); it closes afterwards.",
         }
     }
@@ -92,12 +92,13 @@ pub struct Outcome {
 }
 
 /// Takes out of `v`'s folder what the launcher put there: EchoXR (its files and its copy of
-/// the game), EchoXR Hands' plugin, the plugins and content packs it added, its mod choices, the
-/// `config.yaml` it writes and the game's sign-in; a game config it set aside comes back.
-/// Meta's Platform DLLs stay (the game's own install may have them too). Returns what
-/// couldn't be removed.
+/// the game), EchoXR Hands' plugin, the plugins and content packs it added, its mod choices,
+/// EchoLoader's active plugin folder and any custom server config; a game config it set
+/// aside comes back. Meta's Platform DLLs stay (the game's own install may have them too).
+/// Returns what couldn't be removed.
 pub fn clean_version(v: &InstalledVersion) -> Vec<String> {
     let bin = v.bin_dir();
+    super::launcher::mods::purge_nevr(v);
     let mut files: Vec<PathBuf> = vec![
         bin.join(echoxr::LAUNCHER),
         bin.join(paths::OPENXR_EXE),
@@ -106,7 +107,6 @@ pub fn clean_version(v: &InstalledVersion) -> Vec<String> {
     files.extend(super::launcher::mods::launcher_files(v));
     // The content packs it installed (read before its choices file, which names them, goes).
     let dirs = super::launcher::mods::launcher_dirs(v);
-    files.extend(super::launcher::nevr::logins(v));
     // The Platform SDK beside the game, when it is EchoXR's stand-in or Meta's an older
     // launcher put there (never one of the player's own).
     let platform = bin.join(echoxr::PLATFORM_DLL);
@@ -129,11 +129,9 @@ pub fn clean_version(v: &InstalledVersion) -> Vec<String> {
             }
         }
     }
-    if let Err(e) = super::launcher::nevr::restore_game_config(v) {
+    if let Err(e) = super::launcher::relay::clean_live(v) {
         failed.push(format!("{e:#}"));
     }
-    // Its folder in the launcher's (nEVR 6.0 on): its runtime, mods and the launcher's notes.
-    failed.extend(super::launcher::home::remove(v));
     failed
 }
 
@@ -248,8 +246,6 @@ pub fn run(
                         Err(e) => out.notes.push(format!("{}: {e:#}", v.name)),
                     }
                 }
-                // nEVR's runtime it put into nEVR's root for them (one it didn't stays).
-                super::launcher::nevr_root::take_away();
                 Ok(())
             }
             Part::LinuxSetup => {
@@ -290,15 +286,14 @@ pub fn run(
             }
             Part::SignIn => {
                 super::echovrce::store::forget();
-                for v in &state.versions {
-                    for f in super::launcher::nevr::logins(v) {
-                        let _ = std::fs::remove_file(f);
-                    }
-                }
                 Ok(())
             }
             Part::LauncherData => {
-                // The tray goes first: it reads the data folder.
+                // Stop the background server host and tray before removing launcher data.
+                let _ = super::server_host::stop_background();
+                if let Err(e) = super::server_host::autostart::set(false) {
+                    out.notes.push(format!("Server host start at login: {e:#}"));
+                }
                 super::tray::quit();
                 if let Err(e) = super::tray::set_autostart(false) {
                     out.notes.push(format!("The tray's start at login: {e:#}"));

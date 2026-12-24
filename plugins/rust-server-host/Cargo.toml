@@ -1,0 +1,15 @@
+[package]
+name = "rust-server-host"
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rust Server Host: download and host standalone Echo-RS game servers with Doctor diagnostics."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+echovr-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true

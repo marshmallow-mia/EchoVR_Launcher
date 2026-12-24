@@ -1,0 +1,16 @@
+{
+  "schema": 2,
+  "id": "rust-server-host",
+  "name": "Rust Server Host",
+  "version": "0.1.1",
+  "author": "echo-vrce",
+  "summary": "Download and host standalone Echo-RS game servers (github.com/echo-vrce/Echo-RS) with live matches, 120/180 Hz radio selection, console, and Doctor diagnostics.",
+  "description": "Host Echo VR game servers powered by Echo-RS directly from the launcher. Downloads the Echo-RS server binary from GitHub releases, supervises servers in the background with graceful drain updates, streams the live redacted console, enforces Log/Enforce cheat checks and 120/180 Hz tick rates without exposing balance overrides, and includes the Doctor tab to verify ports, network, and Windows Firewall.",
+  "icon": "globe",
+  "wasm": "plugin.wasm",
+  "permissions": {
+    "services": [
+      "server-host"
+    ]
+  }
+}

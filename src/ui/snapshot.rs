@@ -103,41 +103,11 @@ pub fn shots() -> Vec<Shot> {
             Page::Plugin(1),
             SnapVariant::PluginControllers,
         ),
-        (
-            "plugin_server_host",
-            Page::Plugin(1),
-            SnapVariant::ServerHost,
-        ),
-        (
-            "plugin_server_host_console",
-            Page::Plugin(1),
-            SnapVariant::ServerHostConsole,
-        ),
-        (
-            "plugin_server_host_doctor",
-            Page::Plugin(1),
-            SnapVariant::ServerHostDoctor,
-        ),
-        (
-            "plugin_server_host_edit",
-            Page::Plugin(1),
-            SnapVariant::ServerHostEdit,
-        ),
-        (
-            "plugin_server_host_settings",
-            Page::Plugin(1),
-            SnapVariant::ServerHostSettings,
-        ),
-        ("host_only", Page::Plugin(1), SnapVariant::HostOnly),
+        ("host_only", Page::Plugins, SnapVariant::HostOnly),
         (
             "host_only_settings",
             Page::Settings,
             SnapVariant::HostOnlySettings,
-        ),
-        (
-            "host_only_install",
-            Page::Plugin(1),
-            SnapVariant::HostOnlyInstall,
         ),
         ("dialog_error", Page::Play, SnapVariant::DialogError),
         (
@@ -149,7 +119,6 @@ pub fn shots() -> Vec<Shot> {
         ("mods_no_loader", Page::Mods, SnapVariant::ModsNoLoader),
         ("mods_options", Page::Mods, SnapVariant::ModsOptions),
         ("mods_long_text", Page::Mods, SnapVariant::ModsLongText),
-        ("mods_logs_menu", Page::Mods, SnapVariant::ModsLogsMenu),
         ("play_uwu", Page::Play, SnapVariant::Uwu),
         ("mods_uwu", Page::Mods, SnapVariant::Uwu),
         ("plugins_uwu", Page::Plugins, SnapVariant::Uwu),
@@ -198,16 +167,6 @@ pub fn shots() -> Vec<Shot> {
         ("settings_rail_open", Page::Settings, SnapVariant::RailOpen),
         ("settings_uninstall", Page::Settings, SnapVariant::Uninstall),
         ("install_menu", Page::Install, SnapVariant::MenuOpen),
-        (
-            "install_nevr_menu",
-            Page::Install,
-            SnapVariant::NevrManageMenu,
-        ),
-        (
-            "settings_nevr_version",
-            Page::Settings,
-            SnapVariant::NevrMenu,
-        ),
         ("install_fresh", Page::Install, SnapVariant::Fresh),
         ("install_extracting", Page::Install, SnapVariant::Extracting),
         ("install_quest", Page::Install, SnapVariant::QuestSide),
@@ -215,11 +174,6 @@ pub fn shots() -> Vec<Shot> {
             "install_quest_headsets",
             Page::Install,
             SnapVariant::QuestHeadsets,
-        ),
-        (
-            "play_quest_channel_menu",
-            Page::Play,
-            SnapVariant::QuestChannelMenu,
         ),
         (
             "install_quest_fresh",
@@ -326,7 +280,6 @@ pub fn shots() -> Vec<Shot> {
         ("mods_vd", Page::Mods, SnapVariant::SettingsVirtualDesktop),
         ("play_vd_switch", Page::Play, SnapVariant::DialogVdSwitch),
         ("play_notice_action", Page::Play, SnapVariant::NoticeAction),
-        ("play_notice_nevr", Page::Play, SnapVariant::NoticeNevr),
         (
             "servers_notice_error",
             Page::Servers,
@@ -343,9 +296,9 @@ pub fn shots() -> Vec<Shot> {
             SnapVariant::DialogChannel,
         ),
         (
-            "play_nevr_blocked",
+            "play_loader_blocked",
             Page::Play,
-            SnapVariant::DialogNevrBlocked,
+            SnapVariant::DialogLoaderBlocked,
         ),
         ("mods_locked", Page::Mods, SnapVariant::ModsLocked),
         ("mods_hands", Page::Mods, SnapVariant::ModsHands),
@@ -359,11 +312,6 @@ pub fn shots() -> Vec<Shot> {
             "install_placeholder",
             Page::Install,
             SnapVariant::Placeholder,
-        ),
-        (
-            "install_ask_quest",
-            Page::Install,
-            SnapVariant::InstallAskQuest,
         ),
         ("play_event", Page::Play, SnapVariant::EventSelected),
         ("install_event", Page::Install, SnapVariant::EventSelected),

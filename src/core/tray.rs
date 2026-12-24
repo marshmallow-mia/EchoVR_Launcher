@@ -139,22 +139,6 @@ pub fn start() {
     }
 }
 
-/// Starts this executable with `flag` in the background (no window, no output).
-pub fn start_with(flag: &str) {
-    let Some(exe) = exe() else {
-        return;
-    };
-    let mut cmd = super::process::command(&exe);
-    cmd.arg(flag)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match cmd.spawn() {
-        Ok(_) => tracing::info!("started {flag}"),
-        Err(e) => tracing::warn!("couldn't start {flag}: {e}"),
-    }
-}
-
 /// Ends every tray of this user.
 pub fn quit() {
     use sysinfo::{ProcessesToUpdate, System};

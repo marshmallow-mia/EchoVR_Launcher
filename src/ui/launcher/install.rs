@@ -133,7 +133,6 @@ enum Main {
     /// Install, or reinstall (check and repair) an installed version.
     Install(Box<VersionEntry>),
     QuestConnect,
-    QuestInstall,
     QuestPlay,
     Nothing,
 }
@@ -145,7 +144,6 @@ enum SideAct {
     UpdatePc(Box<InstalledVersion>),
     Help(&'static str),
     QuestCheck,
-    QuestUpdate,
     Nothing,
 }
 
@@ -444,17 +442,15 @@ fn quest_hero(d: &mut Dashboard) -> Hero {
     let status = d.quest_conn.status;
     let ready = status == Some(Status::Ready);
     let installed = ready && d.quest_info.as_ref().is_some_and(|i| i.installed);
-    let known = ready && d.quest_info.is_some();
     let quest_job = d.busy_with(&[Res::Quest]);
     let busy = d.quest_conn.checking || d.quest_busy || quest_job.is_some();
     h.chips.push(match (ready, installed) {
         (true, true) => ("Installed", design::QUEST_ON),
-        (true, false) => ("Not installed", design::QUEST_OFF),
+        (true, false) => ("Coming soon", design::QUEST_OFF),
         _ => d.quest_chip(),
     });
     h.name = hero_name("Echo VR (Quest)", h.logo);
-    h.notes =
-        "nEVR's signed Echo VR, over USB or Wi-Fi. The headset holds one version; the game data is copied only when it is missing.".into();
+    h.notes = crate::core::launcher::quest::INSTALL_UNAVAILABLE.into();
     h.line.parts = play::quest_info(d);
     let busy_tip = quest_job.unwrap_or_else(|| "Wait a moment".into());
     if !ready {
@@ -474,17 +470,9 @@ fn quest_hero(d: &mut Dashboard) -> Hero {
         (h.side_act, h.side_enabled) = (SideAct::Help(url), true);
         h.side_tip = "How to turn on developer mode and USB debugging".into();
     } else if !installed {
-        h.main = Main::QuestInstall;
-        h.enabled = known && !busy;
-        h.grey = !h.enabled;
-        h.tip = if busy {
-            busy_tip.clone()
-        } else {
-            format!(
-                "Download nEVR's Echo VR ({}) and install it on your Quest",
-                d.state.quest_channel.label()
-            )
-        };
+        (h.face, h.main, h.enabled, h.grey) =
+            (Face::Label("COMING SOON"), Main::Nothing, false, true);
+        h.tip = crate::core::launcher::quest::INSTALL_UNAVAILABLE.into();
         h.side = Side::Blue {
             icon: Icon::Refresh,
             label: "Check again",
@@ -503,18 +491,18 @@ fn quest_hero(d: &mut Dashboard) -> Hero {
         } else {
             "Start Echo VR on your Quest".into()
         };
-        let offered = d.quest_info.as_ref().and_then(|i| i.update_offered());
-        h.side = Side::Updates {
-            alert: offered.is_some(),
+        h.side = Side::Blue {
+            icon: Icon::Refresh,
+            label: "Check again",
+            ready: false,
         };
-        (h.side_act, h.side_enabled) = (SideAct::QuestUpdate, !busy);
-        h.side_tip = match (busy, offered) {
-            (true, _) => busy_tip,
-            (false, Some(v)) => format!("Update to nEVR {v}"),
-            (false, None) => "Check for a newer nEVR build for your Quest".into(),
+        (h.side_act, h.side_enabled) = (SideAct::QuestCheck, !busy);
+        h.side_tip = if busy {
+            busy_tip
+        } else {
+            "Look at the headset again".into()
         };
     }
-    h.show_job(hero::job_view(d, setup::QUEST_JOB));
     h
 }
 
@@ -524,7 +512,6 @@ fn do_main(d: &mut Dashboard, ctx: &egui::Context, main: Main) {
             setup::ask_install(d, *e);
         }
         Main::QuestConnect => d.check_quest(ctx, true),
-        Main::QuestInstall => setup::ask_quest_install(d),
         Main::QuestPlay => play::play_quest(d, ctx),
         Main::Nothing => {}
     }
@@ -536,7 +523,6 @@ fn do_side(d: &mut Dashboard, ctx: &egui::Context, act: SideAct) {
         SideAct::UpdatePc(v) => versions::update(d, ctx, *v),
         SideAct::Help(url) => platform::open_url(url),
         SideAct::QuestCheck => d.check_quest(ctx, true),
-        SideAct::QuestUpdate => setup::quest_install(d, ctx, false),
         SideAct::Nothing => {}
     }
 }
@@ -740,7 +726,7 @@ fn how_it_works(kit: &mut Kit, r: Dr) {
         w,
         "1 · Turn on developer mode for your Quest in the Meta Horizon app.\n\n\
          2 · Plug the Quest into this PC by USB and allow USB debugging in the headset. With ADB over the network on (or a headset Find lists), Wi-Fi does it too.\n\n\
-         3 · Press INSTALL. nEVR's Echo VR downloads and goes straight onto the headset.",
+         3 · Quest installs and updates are coming soon. If Echo VR is already installed on your headset, you can start, stop, and save logs from here.",
         15.8,
         design::TEXT,
         dz(18.0),

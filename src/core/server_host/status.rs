@@ -1,7 +1,8 @@
-//! What the supervisor and the window share, per server, as files in its folder:
-//! `status.json` (the supervisor writes it at every change and every 15 seconds),
-//! `control` (the window asks for a start, stop or restart) and `console.log` (what the
-//! server said, for the console view).
+//! Shared files between the `--server-host` background supervisor and the launcher UI:
+//! - `supervisor-status.json`: current state of the supervisor, Echo-RS process, and updater.
+//! - `server-status.json`: live match/player/port status written by `echo-rust-server` (`--status-file`).
+//! - `control`: newline-delimited JSON [`Command`]s sent by the UI to the supervisor.
+//! - `console.log` (and rotating `logs/server-<ts>.log`): redacted Echo-RS output.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,173 +10,237 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::events::Reason;
-
-pub const STATUS: &str = "status.json";
+pub const SUPERVISOR_STATUS: &str = "supervisor-status.json";
 pub const CONTROL: &str = "control";
 pub const CONSOLE: &str = "console.log";
-/// The console log moves to `console.log.1` at this size.
+/// `console.log` rotates to `console.log.1` at this size.
 const CONSOLE_MAX: u64 = 8 * 1024 * 1024;
-/// How often the supervisor rewrites a status that didn't change.
-pub const HEARTBEAT_S: i64 = 15;
+/// Per-run server logs kept under `<data>/server-host/logs/`.
+const LOG_FILES_KEPT: usize = 20;
+/// How often the supervisor rewrites `supervisor-status.json` even when idle.
+pub const HEARTBEAT_S: i64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum State {
-    /// Started, not registered yet.
-    Starting,
-    /// It shows a code for its sign-in (no account, nEVR 6.9.0 on) and waits until it is
-    /// approved on echovrce.com: [`Status::sign_in_url`].
-    AwaitingApproval,
-    /// Waiting for a match.
-    Registered,
-    /// Hosting a match.
-    InSession,
-    Stopping,
-    /// Waiting before it starts again after an error.
-    Backoff,
-    /// Stopped on an error a restart can't fix (sign-in, settings): waits for a change.
-    Failed,
+pub enum SupervisorState {
     #[default]
     Stopped,
+    Starting,
+    Running,
+    /// Waiting for active matches to finish before stopping or applying an update.
+    Draining,
+    /// Swapping the Echo-RS binary on disk while stopped.
+    Updating,
+    /// Waiting to restart after an unexpected exit.
+    Backoff,
+    /// Stopped after an error that retrying won't fix without user action.
+    Failed,
 }
 
-impl State {
-    /// Whether it can be restarted without dropping players.
-    pub fn idle(self) -> bool {
-        !matches!(self, State::InSession | State::Stopping)
-    }
-
+impl SupervisorState {
+    #[allow(dead_code)]
     pub fn words(self) -> &'static str {
         match self {
-            State::Starting => "Starting",
-            State::AwaitingApproval => "Approve its sign-in",
-            State::Registered => "Ready",
-            State::InSession => "In a match",
-            State::Stopping => "Stopping",
-            State::Backoff => "Waiting to restart",
-            State::Failed => "Stopped on an error",
-            State::Stopped => "Stopped",
+            SupervisorState::Stopped => "Stopped",
+            SupervisorState::Starting => "Starting",
+            SupervisorState::Running => "Running",
+            SupervisorState::Draining => "Draining matches",
+            SupervisorState::Updating => "Updating Echo-RS",
+            SupervisorState::Backoff => "Waiting to restart",
+            SupervisorState::Failed => "Stopped on an error",
         }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            SupervisorState::Starting | SupervisorState::Running | SupervisorState::Draining
+        )
     }
 }
 
-/// A server as the supervisor last saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum UpdateBanner {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate(String),
+    Downloading(String),
+    /// Downloaded and staged; waiting for server to drain/stop.
+    Ready(String),
+    /// Draining active matches for this release tag.
+    DrainingFor(String),
+    Installed(String),
+    Failed(String),
+}
+
+/// Snapshot of the supervisor and Echo-RS process, written to `supervisor-status.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct Status {
-    pub name: String,
-    pub state: State,
-    /// Since when it is in that state (Unix seconds).
+pub struct SupervisorStatus {
+    pub state: SupervisorState,
+    /// When the current state began (Unix seconds).
     pub since: i64,
-    /// When this was written (Unix seconds).
+    /// Last heartbeat timestamp (Unix seconds).
     pub updated: i64,
+    /// PID of `echo-rust-server` when live (0 when stopped).
     pub pid: u32,
-    pub port: u16,
-    /// The address EchoVRCE registered it at.
-    pub public_ip: String,
-    /// nEVR's version, from its log.
-    pub runtime: String,
-    /// The match it hosts.
-    pub session: String,
-    pub matches: u32,
+    /// Installed Echo-RS release tag, if known.
+    pub version: String,
     pub restarts: u32,
-    pub registrations: u32,
     pub last_exit: Option<i32>,
-    pub reason: Option<Reason>,
-    /// What went wrong, as the log said it.
     pub last_error: String,
-    /// When it starts again (Backoff, Failed), Unix seconds.
+    /// Next automatic restart timestamp (Unix seconds) during `Backoff`.
     pub next_start: i64,
-    /// AwaitingApproval: the page that approves its code (the code in it), and until when
-    /// (Unix seconds) before it shows a new one.
-    pub sign_in_url: String,
-    pub sign_in_expires: i64,
+    pub update: UpdateBanner,
 }
 
-impl Status {
-    /// Whether the supervisor wrote it lately (else it is gone, and this is old). Either
-    /// way round: after the clock went back, a status from "the future" is old too.
+impl SupervisorStatus {
     pub fn fresh(&self, now: i64) -> bool {
-        (now - self.updated).abs() <= 3 * HEARTBEAT_S
-    }
-
-    /// The overview's words for what it is doing.
-    pub fn summary(&self, now: i64) -> String {
-        if !self.fresh(now) && self.state != State::Stopped {
-            return "Not running (the server host isn't running)".into();
-        }
-        match (self.state, self.reason) {
-            (State::Failed | State::Backoff, Some(r)) => {
-                format!("{}: {}", self.state.words(), r.words())
-            }
-            (s, _) => s.words().to_string(),
-        }
+        (now - self.updated).abs() <= 4 * HEARTBEAT_S
     }
 }
 
-pub fn status_path(dir: &Path) -> PathBuf {
-    dir.join(STATUS)
+pub fn supervisor_status_path(dir: &Path) -> PathBuf {
+    dir.join(SUPERVISOR_STATUS)
 }
 
-/// The status in `dir`, if there is one.
-pub fn read(dir: &Path) -> Option<Status> {
-    let text = std::fs::read_to_string(status_path(dir)).ok()?;
-    serde_json::from_str(&text).ok()
+pub fn read_supervisor() -> SupervisorStatus {
+    read_supervisor_in(&super::dir())
 }
 
-/// Writes `s` into `dir` (through a `.part` and a rename, so a reader never sees half).
-pub fn write(dir: &Path, s: &Status) -> Result<()> {
+pub fn read_supervisor_in(dir: &Path) -> SupervisorStatus {
+    std::fs::read_to_string(supervisor_status_path(dir))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_supervisor_in(dir: &Path, s: &SupervisorStatus) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let path = status_path(dir);
+    let path = supervisor_status_path(dir);
     let part = path.with_extension("json.part");
     std::fs::write(&part, serde_json::to_string_pretty(s)?)?;
     std::fs::rename(&part, &path).with_context(|| format!("replace {}", path.display()))
 }
 
-/// What the window asks a server's supervisor for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// ---- Live Echo-RS `--status-file` (`server-status.json`) ----
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveStatus {
+    pub updated: u64,
+    pub servers: Vec<LiveInstance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveInstance {
+    pub instance: u64,
+    pub port: u16,
+    pub session: Option<LiveSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveSession {
+    pub mode: String,
+    pub map: String,
+    pub lobby: String,
+    pub score: Option<LiveScore>,
+    pub players: Vec<LivePlayer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LiveScore {
+    pub blue: Option<u64>,
+    pub orange: Option<u64>,
+    pub rounds: Option<Vec<u64>>,
+    pub round: Option<u64>,
+    pub clock_s: Option<f64>,
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LivePlayer {
+    pub name: String,
+    pub team: String,
+    pub ping_ms: Option<u64>,
+}
+
+impl LiveScore {
+    /// Formats score, rounds, remaining clock, and phase as a single summary line.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let (Some(b), Some(o)) = (self.blue, self.orange) {
+            parts.push(format!("Blue {b} – {o} Orange"));
+        }
+        if let Some(r) = &self.rounds {
+            let b = r.first().copied().unwrap_or(0);
+            let o = r.get(1).copied().unwrap_or(0);
+            parts.push(format!("Rounds: Blue {b} – {o} Orange"));
+            if let Some(round) = self.round {
+                parts.push(format!("round {round}"));
+            }
+        }
+        if let Some(secs) = self.clock_s {
+            let s = secs.max(0.0) as u64;
+            parts.push(format!("{}:{:02} left", s / 60, s % 60));
+        }
+        if let Some(p) = &self.phase {
+            if !p.is_empty() {
+                parts.push(p.to_lowercase());
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("  ·  "))
+    }
+}
+
+/// Reads the live server status written by `echo-rust-server --status-file`.
+pub fn read_live() -> Option<LiveStatus> {
+    read_live_at(&super::live_status_path())
+}
+
+pub fn read_live_at(path: &Path) -> Option<LiveStatus> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+// ---- UI -> Supervisor commands ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
-    /// Start it again now (also out of a wait after an error).
-    Restart,
-    /// Stop it now, even in a match.
-    StopNow,
-    /// Its settings changed: use them at its next start (after a match), or now when idle.
-    Apply,
+    Start,
+    Stop,
+    Drain,
+    ApplyLive { servers: u16, frame_hz: u16 },
+    CheckUpdate { force: bool },
+    UpdateWhenEmpty,
+    UpdateNow,
+    Quit,
 }
 
-impl Command {
-    fn word(self) -> &'static str {
-        match self {
-            Command::Restart => "restart",
-            Command::StopNow => "stop-now",
-            Command::Apply => "apply",
-        }
-    }
-
-    fn from_word(w: &str) -> Option<Command> {
-        match w.trim() {
-            "restart" => Some(Command::Restart),
-            "stop-now" => Some(Command::StopNow),
-            "apply" => Some(Command::Apply),
-            _ => None,
-        }
-    }
+/// Appends one command for the supervisor to pick up.
+pub fn send(cmd: &Command) -> Result<()> {
+    send_in(&super::dir(), cmd)
 }
 
-/// The window: asks the server in `dir` for `c`.
-pub fn ask(dir: &Path, c: Command) -> Result<()> {
+pub fn send_in(dir: &Path, cmd: &Command) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join(CONTROL))?;
-    writeln!(f, "{}", c.word())?;
+    writeln!(f, "{}", serde_json::to_string(cmd)?)?;
     Ok(())
 }
 
-/// The supervisor: what was asked for the server in `dir` (once).
-pub fn take(dir: &Path) -> Vec<Command> {
+/// Atomically takes all queued commands for the supervisor.
+pub fn take_in(dir: &Path) -> Vec<Command> {
     let path = dir.join(CONTROL);
     let taken = path.with_extension("taken");
     if std::fs::rename(&path, &taken).is_err() {
@@ -183,14 +248,19 @@ pub fn take(dir: &Path) -> Vec<Command> {
     }
     let text = std::fs::read_to_string(&taken).unwrap_or_default();
     let _ = std::fs::remove_file(&taken);
-    text.lines().filter_map(Command::from_word).collect()
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Command>(l.trim()).ok())
+        .collect()
 }
 
-/// Where a server's console goes: appended to `console.log`, which moves to `.1` when it
-/// gets big.
+// ---- Console log & tail ----
+
+/// Writes redacted Echo-RS output to both `console.log` (rolling) and a per-run file under
+/// `logs/server-<ts>.log` (keeping the newest 20 runs).
 pub struct Console {
     path: PathBuf,
     file: Option<std::fs::File>,
+    run_file: Option<std::fs::File>,
     size: u64,
 }
 
@@ -204,10 +274,39 @@ impl Console {
             .open(&path)
             .ok();
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Console { path, file, size }
+        Console {
+            path,
+            file,
+            run_file: None,
+            size,
+        }
     }
 
-    /// One line, as it came.
+    /// Starts a new per-run log file under `dir/logs/server-<unix>.log`, pruning old runs.
+    pub fn start_run_log(&mut self, dir: &Path) -> Option<PathBuf> {
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).ok()?;
+        let mut old: Vec<PathBuf> = std::fs::read_dir(&logs)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("server-") && n.ends_with(".log"))
+            })
+            .collect();
+        old.sort();
+        while old.len() >= LOG_FILES_KEPT {
+            let _ = std::fs::remove_file(old.remove(0));
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = logs.join(format!("server-{secs}.log"));
+        self.run_file = std::fs::File::create(&path).ok();
+        Some(path)
+    }
+
     pub fn line(&mut self, text: &str) {
         if self.size > CONSOLE_MAX {
             self.file = None;
@@ -219,32 +318,54 @@ impl Console {
                 .ok();
             self.size = 0;
         }
+        let clean = super::redact_line(&strip_ansi(text.trim_end_matches(['\r', '\n'])));
+        let line = format!("{clean}\n");
         if let Some(f) = &mut self.file {
-            let line = format!("{}\n", text.trim_end_matches(['\r', '\n']));
             if f.write_all(line.as_bytes()).is_ok() {
                 self.size += line.len() as u64;
             }
         }
+        if let Some(f) = &mut self.run_file {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 
-    /// One of the supervisor's own lines (`[host] …`).
     pub fn host(&mut self, text: &str) {
         self.line(&format!("[host] {text}"));
     }
 }
 
-/// The window's view of a console log: reads what was added since the last call.
+/// Strips ANSI escape sequences from console output.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if d.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Incremental file tailer for the Console tab.
 #[derive(Debug, Default)]
 pub struct Tail {
     path: PathBuf,
     pos: u64,
-    /// The file's start, to tell a new one (moved to `.1`) from the old.
     head: Vec<u8>,
     partial: String,
 }
 
 impl Tail {
-    /// Follows `dir`'s console log, from its last `back` bytes.
     pub fn new(dir: &Path, back: u64) -> Tail {
         let path = dir.join(CONSOLE);
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -256,37 +377,6 @@ impl Tail {
         }
     }
 
-    /// Goes on from the file's last `back` bytes when more than that came since the last
-    /// read: a console that wasn't on screen for a while starts again from there, as a
-    /// new one does, instead of reading all it missed. Whether it skipped.
-    pub fn skip_to_last(&mut self, back: u64) -> bool {
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
-            return false;
-        };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut head = vec![0u8; 64.min(len as usize)];
-        let _ = f.read_exact(&mut head);
-        let same =
-            self.head.is_empty() || head.starts_with(&self.head[..self.head.len().min(head.len())]);
-        let from = if same && len >= self.pos { self.pos } else { 0 };
-        if len - from <= back {
-            return false;
-        }
-        self.pos = len - back;
-        self.head = head;
-        self.partial.clear();
-        true
-    }
-
-    /// Follows the file `path` from its start.
-    pub fn file(path: &Path) -> Tail {
-        Tail {
-            path: path.to_path_buf(),
-            ..Tail::default()
-        }
-    }
-
-    /// The whole lines added since the last call.
     pub fn read(&mut self) -> Vec<String> {
         let Ok(mut f) = std::fs::File::open(&self.path) else {
             return Vec::new();
@@ -298,7 +388,6 @@ impl Tail {
             || (!self.head.is_empty()
                 && !head.starts_with(&self.head[..self.head.len().min(head.len())]))
         {
-            // A new file: from its start.
             self.pos = 0;
             self.partial.clear();
         }
@@ -326,53 +415,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_round_trip_and_freshness() {
+    fn commands_round_trip_and_take_once() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Status {
-            name: "echo-1".into(),
-            state: State::Registered,
-            updated: 100,
-            ..Status::default()
-        };
-        write(dir.path(), &s).unwrap();
-        assert_eq!(read(dir.path()).unwrap(), s);
-        assert!(s.fresh(140));
-        assert!(!s.fresh(200));
-        assert!(!s.fresh(0));
-        assert!(s.summary(200).starts_with("Not running"));
-        assert_eq!(s.summary(110), "Ready");
-        assert!(!State::InSession.idle());
+        send_in(dir.path(), &Command::Start).unwrap();
+        send_in(
+            dir.path(),
+            &Command::ApplyLive {
+                servers: 6,
+                frame_hz: 180,
+            },
+        )
+        .unwrap();
+        let got = take_in(dir.path());
+        assert_eq!(
+            got,
+            vec![
+                Command::Start,
+                Command::ApplyLive {
+                    servers: 6,
+                    frame_hz: 180
+                }
+            ]
+        );
+        assert!(take_in(dir.path()).is_empty());
     }
 
     #[test]
-    fn commands_are_taken_once() {
+    fn parses_echo_rs_live_status_json() {
+        let json = r#"{
+            "updated": 1760000000,
+            "servers": [
+                {
+                    "instance": 0,
+                    "port": 6792,
+                    "session": {
+                        "mode": "echo_arena",
+                        "map": "mpl_arena_a",
+                        "lobby": "0f5c1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b",
+                        "score": {"blue": 4, "orange": 2, "clock_s": 125.0, "phase": "Playing"},
+                        "players": [{"name": "Alice", "team": "blue", "ping_ms": 32}]
+                    }
+                },
+                { "instance": 1, "port": 6793, "session": null }
+            ]
+        }"#;
         let dir = tempfile::tempdir().unwrap();
-        ask(dir.path(), Command::Apply).unwrap();
-        ask(dir.path(), Command::Restart).unwrap();
-        assert_eq!(take(dir.path()), vec![Command::Apply, Command::Restart]);
-        assert!(take(dir.path()).is_empty());
+        let path = dir.path().join("server-status.json");
+        std::fs::write(&path, json).unwrap();
+        let live = read_live_at(&path).unwrap();
+        assert_eq!(live.servers.len(), 2);
+        let sess = live.servers[0].session.as_ref().unwrap();
+        assert_eq!(
+            sess.score.as_ref().unwrap().summary().as_deref(),
+            Some("Blue 4 – 2 Orange  ·  2:05 left  ·  playing")
+        );
+        assert!(live.servers[1].session.is_none());
     }
 
     #[test]
-    fn tails_the_console() {
+    fn console_strips_ansi_and_redacts_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Console::open(dir.path());
-        c.line("one");
+        c.line("\x1b[32mINFO\x1b[0m connecting ws://host/serverdb?password=secret&x=1");
         let mut t = Tail::new(dir.path(), 1 << 20);
-        assert_eq!(t.read(), vec!["one"]);
-        c.host("two\r\n");
-        assert_eq!(t.read(), vec!["[host] two"]);
-        assert!(t.read().is_empty());
-
-        // Little came meanwhile: nothing skipped.
-        c.line("three");
-        assert!(!t.skip_to_last(1 << 20));
-        assert_eq!(t.read(), vec!["three"]);
-        // More than `back` came: only the last bytes are read.
-        for i in 0..100 {
-            c.line(&format!("line {i:03}"));
-        }
-        assert!(t.skip_to_last(9));
-        assert_eq!(t.read(), vec!["line 099"]);
+        let lines = t.read();
+        assert_eq!(
+            lines,
+            vec!["INFO connecting ws://host/serverdb?password=•••&x=1"]
+        );
     }
 }

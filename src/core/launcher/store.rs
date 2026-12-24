@@ -9,9 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{Catalog, VersionEntry};
-use super::nevr::NevrUpdates;
 use super::update_check::Channel;
-use crate::core::nevr_release::NevrChannel;
 use crate::core::paths;
 
 pub const SCHEMA: u32 = 3;
@@ -80,8 +78,8 @@ pub struct LaunchProfile {
     pub vd_via: VdVia,
     /// Flat mode only: `-spectatorstream`.
     pub spectator: bool,
-    /// No longer an option: Flat always starts with `-windowed` (nEVR's "no headset"), VR
-    /// never. Kept so launcher.json reads as before.
+    /// No longer an option: Flat always starts with `-windowed`, VR never. Kept so
+    /// launcher.json reads as before.
     pub windowed: bool,
     /// Extra arguments, split like a command line (quotes group).
     pub extra_args: String,
@@ -198,23 +196,6 @@ pub struct LauncherState {
     pub quest_ip: Option<String>,
     /// Reach the Quest's ADB over the network too (turned on over USB once).
     pub quest_adb_network: bool,
-    /// nEVR's channel the Quest installs from (Play's picker): stable unless picked.
-    pub quest_channel: NevrChannel,
-    /// nEVR's channel Echo VR on the PC updates to where its update follows nEVR's channels
-    /// (Settings' "nEVR channel"): any channel nEVR's manifest has, stable unless picked. A
-    /// name that can't be a channel is stable. nEVR 6.17.0 on follows it too when it updates
-    /// itself.
-    #[serde(deserialize_with = "channel_name")]
-    pub nevr_channel: String,
-    /// The release of nEVR's Echo VR on the PC stays at (Settings' "nEVR version"), in place
-    /// of its channel's newest: one the player moved up or down to. None follows
-    /// `nevr_channel`. nEVR doesn't update itself while one is picked. Anything that isn't a
-    /// version `X.Y.Z` is none.
-    #[serde(deserialize_with = "version_name")]
-    pub nevr_version: Option<String>,
-    /// Who updates nEVR's runtime from 6.18.0 on (Settings' "nEVR updates"): nEVR itself
-    /// unless the launcher is picked.
-    pub nevr_updates: NevrUpdates,
     /// The EchoVRCE account echovrce.com inside the launcher was signed in for.
     pub vrce_site_account: Option<String>,
     /// Linux: the Steam shortcut that starts Echo VR (its appid), once set up.
@@ -238,9 +219,6 @@ pub struct LauncherState {
     /// Content packs that play on a server of their own instead of EchoVRCE (by the pack's
     /// id, e.g. "echocombat"): where, and as whom. None set: EchoVRCE, as without the pack.
     pub pack_servers: std::collections::BTreeMap<String, PackServer>,
-    /// How much nEVR logs (Mods → Logs): the launcher writes nEVR's log filter from it
-    /// before each start. The default leaves nEVR's own.
-    pub nevr_logging: super::nevr::Logging,
     /// The server the live build plays on instead of EchoVRCE, as a launcher plugin set it
     /// (its `server` step, after the player said yes). A pack's own server comes first.
     /// None: EchoVRCE.
@@ -256,6 +234,12 @@ pub struct LauncherState {
     pub event_builds: bool,
     /// EchoXR Hands is on (Mods page): it plays along whenever EchoXR runs on SteamVR.
     pub echoxr_hands: bool,
+    /// EVR-Runtime's beta: its base comes from the beta feed, and the game updates from it.
+    pub evr_beta: bool,
+    /// Pinned EVR-Runtime GitHub release tag (e.g. `"v0.10.6"`). `None`: Latest.
+    pub evr_version: Option<String>,
+    /// The one-time nEVR removal sweep has completed.
+    pub nevr_purged: bool,
     /// The rail is unfolded: the tabs' names beside their icons (new players start so).
     pub rail_open: bool,
     /// The plugins' tabs in the rail, in the order the player put them (plugin ids). One
@@ -274,10 +258,10 @@ pub struct LauncherState {
     pub desktop_notifications: bool,
     /// The designer's video plays behind the pages (else its first frame stands still).
     pub animated_background: bool,
-    /// Host-only mode, for a PC that only runs game servers: the window shows the plugins'
-    /// tabs (the Server host), Install, Mods, Plugins and Settings, and doesn't watch for a game or a
-    /// Quest, keep versions ready, ask EchoVRCE for lobbies, friends and invites, fetch
-    /// the news or play the background video.
+    /// Host-only mode, for a PC that only runs Echo-RS game servers: the window shows
+    /// Server Host, Plugins, and Settings, and doesn't watch for a game or a Quest, keep
+    /// versions ready, ask EchoVRCE for lobbies, friends and invites, fetch the news or
+    /// play the background video.
     pub host_only: bool,
     /// The tray keeps looking for updates while the launcher is closed.
     pub tray: bool,
@@ -311,8 +295,7 @@ pub struct LauncherState {
 }
 
 /// The server a content pack plays on instead of EchoVRCE (Settings), and your account
-/// there. Like the classic lobbies account, the password goes into the game's config in
-/// plain text (nEVR reads it from there).
+/// there. Like the classic lobbies account, the password goes into the game's `_local/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PackServer {
@@ -333,7 +316,7 @@ pub struct PackServer {
 pub struct GameServer {
     /// What the plugin calls it ("EchoCombat test server"); empty: its address.
     pub name: String,
-    /// EchoVRCE's kind of server (Nakama, through nEVR), or an EchoRelay server.
+    /// EchoVRCE's kind of server (Nakama) or an EchoRelay server.
     pub kind: ServerKind,
     /// Where and as whom. On EchoRelay: `host:port`, and the password with
     /// [`GameServer::display_name`].
@@ -349,11 +332,10 @@ pub struct GameServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ServerKind {
-    /// EchoVRCE's kind (Nakama): nEVR connects to it.
+    /// EchoVRCE / Nakama server configured via `_local/config.json`.
     #[default]
     Nakama,
-    /// An EchoRelay server: the live build plays there as the event builds do, with
-    /// EchoLoader and EchoRelay's patch in nEVR's place.
+    /// An EchoRelay server configured via `_local/config.json` with EchoLoader 2 and EchoRelay's patch.
     EchoRelay,
 }
 
@@ -409,10 +391,6 @@ impl Default for LauncherState {
             show_launch_options: false,
             quest_ip: None,
             quest_adb_network: false,
-            quest_channel: Default::default(),
-            nevr_channel: NevrChannel::Stable.name().to_string(),
-            nevr_version: None,
-            nevr_updates: Default::default(),
             vrce_site_account: None,
             linux_appid: None,
             steam_flatpak_override: false,
@@ -423,6 +401,9 @@ impl Default for LauncherState {
             relay_server: super::relay::DEFAULT_SERVER.into(),
             event_builds: EVENT_BUILDS_DEFAULT,
             echoxr_hands: false,
+            evr_beta: false,
+            evr_version: None,
+            nevr_purged: false,
             rail_open: true,
             rail_order: Vec::new(),
             rail_unpinned: Default::default(),
@@ -436,7 +417,6 @@ impl Default for LauncherState {
             tray_at_login: false,
             relay_account: None,
             pack_servers: Default::default(),
-            nevr_logging: Default::default(),
             game_server: None,
             plugins_seen: None,
             launcher_channel: Channel::Main,
@@ -464,24 +444,6 @@ pub fn default_library() -> String {
     }
 }
 
-/// launcher.json's `nevr_channel`: a name nEVR's channels can have (`[a-z]+`), else stable.
-fn channel_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let name = <String as Deserialize>::deserialize(d)?;
-    Ok(if crate::core::nevr_release::channel_ok(&name) {
-        name
-    } else {
-        NevrChannel::Stable.name().to_string()
-    })
-}
-
-/// launcher.json's `nevr_version`: a version `X.Y.Z`, else none (the channel).
-fn version_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    let v = <serde_json::Value as Deserialize>::deserialize(d)?;
-    Ok(v.as_str()
-        .filter(|v| crate::core::nevr_release::semver_ok(v))
-        .map(str::to_string))
-}
-
 pub fn state_file() -> PathBuf {
     paths::data_dir().join("launcher.json")
 }
@@ -491,10 +453,6 @@ impl LauncherState {
         let s = Self::load_upgraded(&state_file());
         crate::core::pc_update::set_channel(s.update_manifest.as_deref());
         crate::core::pc_update::set_launcher_channel(s.launcher_channel);
-        crate::core::pc_update::set_nevr_channel(&s.nevr_channel);
-        crate::core::pc_update::set_nevr_version(s.nevr_version.as_deref());
-        super::nevr::set_updates(s.nevr_updates_now());
-        super::quest::set_channel(s.quest_channel);
         super::dev_code::set_all(&s.dev_codes);
         super::prefs::set(&s);
         s
@@ -561,24 +519,9 @@ impl LauncherState {
         self
     }
 
-    /// Who updates nEVR's runtime now: the launcher while a version is picked (Settings'
-    /// "nEVR version"), which nEVR would otherwise leave at once for its channel's newest;
-    /// else Settings' "nEVR updates".
-    pub fn nevr_updates_now(&self) -> NevrUpdates {
-        if self.nevr_version.is_some() {
-            NevrUpdates::Launcher
-        } else {
-            self.nevr_updates
-        }
-    }
-
     pub fn save(&self) -> Result<()> {
         crate::core::pc_update::set_channel(self.update_manifest.as_deref());
         crate::core::pc_update::set_launcher_channel(self.launcher_channel);
-        crate::core::pc_update::set_nevr_channel(&self.nevr_channel);
-        crate::core::pc_update::set_nevr_version(self.nevr_version.as_deref());
-        super::nevr::set_updates(self.nevr_updates_now());
-        super::quest::set_channel(self.quest_channel);
         super::dev_code::set_all(&self.dev_codes);
         super::prefs::set(self);
         self.save_to(&state_file())
@@ -1020,95 +963,16 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_quest_channel() {
+    fn ignores_retired_nevr_fields_in_older_state() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("launcher.json");
-        assert_eq!(
-            LauncherState::load_from(&f).quest_channel,
-            NevrChannel::Stable
-        );
-        std::fs::write(&f, r#"{"schema":3}"#).unwrap();
-        let mut s = LauncherState::load_from(&f);
-        assert_eq!(s.quest_channel, NevrChannel::Stable);
-        s.quest_channel = NevrChannel::Beta;
-        s.save_to(&f).unwrap();
-        assert!(std::fs::read_to_string(&f)
-            .unwrap()
-            .contains(r#""quest_channel": "beta""#));
-        assert_eq!(
-            LauncherState::load_from(&f).quest_channel,
-            NevrChannel::Beta
-        );
-    }
-
-    #[test]
-    fn echo_vr_follows_nevr_stable_unless_another_channel_is_picked() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("launcher.json");
-        assert_eq!(LauncherState::load_from(&f).nevr_channel, "stable");
-        // From before the setting (when Main's update followed nEVR's beta): stable.
-        std::fs::write(&f, r#"{"schema":3}"#).unwrap();
-        let mut s = LauncherState::load_from(&f);
-        assert_eq!(s.nevr_channel, "stable");
-        s.nevr_channel = "beta".into();
-        s.save_to(&f).unwrap();
-        assert!(std::fs::read_to_string(&f)
-            .unwrap()
-            .contains(r#""nevr_channel": "beta""#));
+        std::fs::write(
+            &f,
+            r#"{"schema":3,"quest_channel":"beta","nevr_channel":"beta","nevr_logging":"debug"}"#,
+        )
+        .unwrap();
         let s = LauncherState::load_from(&f);
-        assert_eq!(s.nevr_channel, "beta");
-        // Each on its own: the Quest's stays stable.
-        assert_eq!(s.quest_channel, NevrChannel::Stable);
-        // Any channel nEVR has; a name that can't be one is stable.
-        std::fs::write(&f, r#"{"schema":3,"nevr_channel":"nightly"}"#).unwrap();
-        assert_eq!(LauncherState::load_from(&f).nevr_channel, "nightly");
-        std::fs::write(&f, r#"{"schema":3,"nevr_channel":"../x"}"#).unwrap();
-        assert_eq!(LauncherState::load_from(&f).nevr_channel, "stable");
-    }
-
-    #[test]
-    fn echo_vr_follows_its_channel_unless_a_version_is_picked() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("launcher.json");
-        std::fs::write(&f, r#"{"schema":3}"#).unwrap();
-        let mut s = LauncherState::load_from(&f);
-        assert_eq!(s.nevr_version, None);
-        assert_eq!(s.nevr_updates_now(), NevrUpdates::Nevr);
-        s.nevr_version = Some("6.16.5".into());
-        // A picked version stays: nEVR doesn't update itself away from it.
-        assert_eq!(s.nevr_updates_now(), NevrUpdates::Launcher);
-        s.save_to(&f).unwrap();
-        assert_eq!(
-            LauncherState::load_from(&f).nevr_version.as_deref(),
-            Some("6.16.5")
-        );
-        // Anything but a version: the channel.
-        for bad in [r#""latest""#, r#""../6.1.0""#, "null", "5"] {
-            std::fs::write(&f, format!(r#"{{"schema":3,"nevr_version":{bad}}}"#)).unwrap();
-            let s = LauncherState::load_from(&f);
-            assert_eq!(s.nevr_version, None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn nevr_updates_itself_unless_the_launcher_is_picked() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("launcher.json");
-        std::fs::write(&f, r#"{"schema":3}"#).unwrap();
-        let mut s = LauncherState::load_from(&f);
-        assert_eq!(s.nevr_updates, NevrUpdates::Nevr);
-        s.nevr_updates = NevrUpdates::Launcher;
-        s.save_to(&f).unwrap();
-        assert!(std::fs::read_to_string(&f)
-            .unwrap()
-            .contains(r#""nevr_updates": "launcher""#));
-        assert_eq!(
-            LauncherState::load_from(&f).nevr_updates,
-            NevrUpdates::Launcher
-        );
-        // A choice a later launcher has: nEVR's own.
-        std::fs::write(&f, r#"{"schema":3,"nevr_updates":"someone"}"#).unwrap();
-        assert_eq!(LauncherState::load_from(&f).nevr_updates, NevrUpdates::Nevr);
+        assert_eq!(s.schema, SCHEMA);
     }
 
     fn catalog() -> Catalog {

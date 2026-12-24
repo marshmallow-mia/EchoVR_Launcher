@@ -36,8 +36,6 @@ pub(super) enum Action {
     UseNewest(String),
     /// Updates installed version `id`'s game files again.
     UpdateVersion(String),
-    /// Updates the game on the Quest.
-    UpdateQuest,
     /// Points Echo VR's entry in SteamVR's library at the version picked now.
     SteamVrLibrary,
     /// Installs what the update check found.
@@ -196,11 +194,10 @@ mod tests {
     #[test]
     fn a_done_offer_is_taken_back() {
         let mut q = Notices::default();
-        q.push(
-            Notice::info("nEVR 6.16.4 is out for your Quest").with("Update", Action::UpdateQuest),
-        );
+        let act = Action::UpdateVersion("pc-latest".into());
+        q.push(Notice::info("An Echo VR update is available").with("Update", act.clone()));
         q.push(Notice::info("b"));
-        q.withdraw(&Action::UpdateQuest);
+        q.withdraw(&act);
         assert_eq!(
             q.current().map(|(n, more)| (n.text.as_str(), more)),
             Some(("b", 0))

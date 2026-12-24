@@ -378,6 +378,29 @@ impl Kids<'_> {
         }))
     }
 
+    /// Radio buttons: mutually exclusive options drawn side by side (`choice` with a
+    /// `radio:` prefix on `id`, keeping full WIT ABI compatibility).
+    pub fn radio(
+        &mut self,
+        id: &str,
+        label: &str,
+        options: Vec<(String, String)>,
+        selected: &str,
+    ) -> &mut Self {
+        let rid = if id.starts_with("radio:") {
+            id.to_string()
+        } else {
+            format!("radio:{id}")
+        };
+        self.add(Node::Choice(Choice {
+            id: rid,
+            label: label.into(),
+            options,
+            selected: selected.into(),
+            enabled: true,
+        }))
+    }
+
     pub fn toggle(&mut self, id: &str, label: &str, on: bool) -> &mut Self {
         self.add(Node::Toggle(Toggle {
             id: id.into(),

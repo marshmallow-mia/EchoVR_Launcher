@@ -1,22 +1,21 @@
 //! What "Upload logs" sends: every log of the last two weeks there is: the launcher's own,
-//! Echo VR's (each installed version's `_local/r14logs`), EchoXR's, nEVR's in every folder
-//! it writes to ([`nevr::log_places`], [`nevr::bin_places`]: its starts, crash records and
-//! reports, its host's and boot logs, its plugins'), the Server host's servers' (their
-//! consoles and their own nEVR folders), and the Quest's logs saved last (Echo VR's,
-//! nEVR's own log and crash records, the game's logcat capture, AssetPatches'). One plain-text
-//! bundle (no archive, nothing to unpack), each file cut to its newest part and cleaned so
-//! the upload service always takes a real log (it refuses anything that isn't plain text).
+//! Echo VR's (each installed version's `_local/r14logs`), EchoXR's, each version's plugin
+//! logs (`bin/win10/plugin_logs`), the Echo-RS server host's console and server logs, and
+//! the Quest's logs saved last (Echo VR's, the game's logcat capture, AssetPatches'). One
+//! plain-text bundle (no archive, nothing to unpack), each file cut to its newest part and
+//! cleaned so the upload service always takes a real log (it refuses anything that isn't
+//! plain text).
 //!
 //! The service says how many files and bytes it takes ([`limits`]; 24 files when it
 //! doesn't say), and refuses a whole upload past that: the bundle never holds more. When
-//! more is found, crash records and their starts' logs go first ([`Rank`]); the index the
+//! more is found, key logs and each folder's newest go first ([`Rank`]); the index the
 //! bundle starts with ([`INDEX`]) names every log found, sent or not, and why.
 //!
 //! ```text
 //! ECHOVR-LOGS 1
 //! FILE launcher/upload-index.txt 2210
 //! <exactly that many bytes>
-//! FILE plugin/root.logs.nevr-crash-68c0-1dd68cae112e7c4.txt 885
+//! FILE plugin/server-console.log 885
 //! <...>
 //! END
 //! ```
@@ -27,7 +26,6 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Result};
 
-use super::launcher::nevr::{self, Place};
 use super::launcher::store::InstalledVersion;
 use super::paths;
 
@@ -46,7 +44,7 @@ const RECENT: Duration = Duration::from_secs(14 * 24 * 3600);
 const DEPTH: usize = 4;
 
 /// The launcher's own logs (its window's, Linux' PLAY through Steam, the administrator
-/// helper's and the tray's), as `core::log` writes and rotates them, and Proton's output
+/// helper's, and the tray's), as `core::log` writes and rotates them, and Proton's output
 /// of the last Linux start.
 const LAUNCHER_LOGS: [&str; 9] = [
     "EchoVR_Launcher.log",
@@ -165,7 +163,7 @@ impl Kind {
             Kind::Launcher => "Launcher",
             Kind::EchoXr => "EchoXR",
             Kind::Echo => "Echo VR",
-            Kind::Plugin => "nEVR and plugins",
+            Kind::Plugin => "Plugins & servers",
             Kind::Quest => "Quest",
         }
     }
@@ -176,7 +174,7 @@ impl Kind {
             Kind::Launcher => "the launcher",
             Kind::EchoXr => "EchoXR",
             Kind::Echo => "Echo VR",
-            Kind::Plugin => "nEVR and its plugins",
+            Kind::Plugin => "plugins and game servers",
             Kind::Quest => "your Quest",
         }
     }
@@ -185,9 +183,7 @@ impl Kind {
 /// Which logs go first when the service takes fewer than were found.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
-    /// A crash record or report, and the log of the start it is of.
-    Crash,
-    /// The launcher's current logs, nEVR's host and boot logs.
+    /// The launcher's current logs and the server console.
     Key,
     /// The newest log of each folder.
     Newest,
@@ -274,25 +270,15 @@ pub(crate) fn newest_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<(PathBuf
     files
 }
 
-/// Pure: whether `name` is a log (or a crash dump, to be named): a `.log`, `.txt` or
-/// `.jsonl`, nEVR's sent or refused crash reports, a `.dmp`. Never a sign-in or its
-/// install id.
+/// Pure: whether `name` is a log (or a crash dump, to be named): a `.log`, `.txt`,
+/// `.jsonl`, or `.dmp`. Never a sign-in or install id.
 pub(crate) fn is_log(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     !n.starts_with('.')
         && n != "install-id.txt"
-        // nEVR 5.13's note where its logs were (a path, not a log).
-        && n != "moved-to-nevr-root.txt"
-        && [
-            ".log",
-            ".txt",
-            ".jsonl",
-            ".report.txt.sent",
-            ".report.txt.rejected",
-            ".dmp",
-        ]
-        .iter()
-        .any(|e| n.ends_with(e))
+        && [".log", ".txt", ".jsonl", ".dmp"]
+            .iter()
+            .any(|e| n.ends_with(e))
 }
 
 /// Pure: how a time reads in the index, `2026-10-31T00:01:25Z` (as a log line starts).
@@ -431,15 +417,8 @@ impl Collector {
         }
     }
 
-    /// nEVR's folders.
-    fn places(&mut self, places: &[Place]) {
-        for p in places {
-            self.dir(Kind::Plugin, &p.label, &p.dir, p.deep, &is_log);
-        }
-    }
-
-    /// What goes first: crash records and reports with their starts' logs, the launcher's
-    /// current logs and nEVR's host and boot logs, then each folder's newest.
+    /// What goes first: the launcher's current logs and the server console, then each
+    /// folder's newest.
     fn rank(&mut self) {
         let file = |s: &Source| {
             s.path
@@ -448,12 +427,6 @@ impl Collector {
                 .to_string_lossy()
                 .into_owned()
         };
-        let crashed: HashSet<String> = self
-            .found
-            .sources
-            .iter()
-            .filter_map(|s| nevr::crash_run(&file(s)))
-            .collect();
         // One newest log per folder, a tie going to the last name: Linux stamps files with a
         // coarse clock, and logs written in the same tick all counted as the newest.
         let mut newest: HashMap<(Kind, PathBuf), (SystemTime, PathBuf)> = HashMap::new();
@@ -467,24 +440,9 @@ impl Collector {
         }
         for s in &mut self.found.sources {
             let f = file(s);
-            s.run = nevr::crash_run(&f).or_else(|| {
-                (!crashed.is_empty() && nevr::is_run_log(&f))
-                    .then(|| nevr::run_of(&s.path))
-                    .flatten()
-                    .filter(|r| crashed.contains(r))
-            });
-            let crash = s.run.is_some()
-                || (f.starts_with("nevr-host-") && f.contains(".report.txt"))
-                || nevr::is_host_fallback(&f)
-                || (s.kind == Kind::Quest && in_quest_crashes(&s.path));
-            let key = (s.kind == Kind::Launcher && LAUNCHER_LOGS[..5].contains(&f.as_str()))
-                || f == nevr::HOST_LOG
-                || f == "nevr-boot.jsonl"
-                || (s.kind == Kind::Quest && f == QUEST_NEVR_LOG);
+            let key = s.kind == Kind::Launcher && LAUNCHER_LOGS[..5].contains(&f.as_str());
             let folder = s.path.parent().unwrap_or(Path::new("")).to_path_buf();
-            s.rank = if crash {
-                Rank::Crash
-            } else if key {
+            s.rank = if key {
                 Rank::Key
             } else if newest
                 .get(&(s.kind, folder))
@@ -501,33 +459,9 @@ impl Collector {
     }
 }
 
-/// nEVR's own log on the Quest (its rotations are named `nevr-sentinel.<time>.log`).
-const QUEST_NEVR_LOG: &str = "nevr-sentinel.log";
-
-/// Pure: whether a saved Quest log is one of nEVR's crash records (what it writes beside a
-/// crash dump, in its `nevr-crashes` folder or, failing that, in `/data/local/tmp`'s).
-fn in_quest_crashes(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::file_name)
-        .is_some_and(|d| d == "nevr-crashes" || d == "tmp-crashes")
-}
-
-/// A game server of the Server host: its name and folder.
-struct ServerLogs {
-    name: String,
-    dir: PathBuf,
-}
-
-/// Every log there is: from the launcher's log folder `log_dir`, nEVR's folders `places`
-/// (this computer's and each server's own), the installed `versions` (Echo VR's, EchoXR's,
-/// nEVR's beside the game) and the Server host's `servers` (consoles, game folders).
-fn collect_from(
-    log_dir: &Path,
-    places: &[Place],
-    versions: &[InstalledVersion],
-    servers: &[ServerLogs],
-    now: SystemTime,
-) -> Found {
+/// Every log there is: from the launcher's log folder `log_dir`, the installed `versions`
+/// (Echo VR's, EchoXR's, and plugin logs), and the Quest's last pulled logs.
+fn collect_from(log_dir: &Path, versions: &[InstalledVersion], now: SystemTime) -> Found {
     let mut c = Collector::new(now);
     // The launcher's own whatever their age: they say what it did last.
     for n in LAUNCHER_LOGS {
@@ -546,30 +480,13 @@ fn collect_from(
             .join("_local/r14logs");
         c.dir(Kind::Echo, &v.id, &r14, false, &is_log);
     }
-    c.places(places);
     for v in &present {
-        let bin = v.bin_dir();
-        c.places(&nevr::bin_places(&bin, &format!("{}.", v.id)));
-        c.dir(Kind::Plugin, &v.id, &bin, false, &nevr::is_host_fallback);
-    }
-    for s in servers {
-        let console = s.dir.join(crate::core::server_host::status::CONSOLE);
-        c.file(
-            Kind::Plugin,
-            &format!("server-{}-console.log", s.name),
-            console,
-            false,
-        );
-        let root = crate::core::server_host::farm_root(&s.dir);
-        let bin = crate::core::server_host::farm::bin_in(&root);
-        let label = format!("server-{}", s.name);
-        c.places(&nevr::bin_places(&bin, &format!("{label}.")));
-        c.dir(Kind::Plugin, &label, &bin, false, &nevr::is_host_fallback);
+        let plugin_logs = v.bin_dir().join("plugin_logs");
         c.dir(
-            Kind::Echo,
-            &label,
-            &root.join("_local/r14logs"),
-            false,
+            Kind::Plugin,
+            &format!("{}.plugin_logs", v.id),
+            &plugin_logs,
+            true,
             &is_log,
         );
     }
@@ -601,37 +518,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Every log there is for these installed versions, the Server host's servers and nEVR's
-/// folders on this computer (and each server's own).
+/// Every log there is for these installed versions and Quest.
 pub fn collect(versions: &[InstalledVersion]) -> Found {
-    let servers: Vec<ServerLogs> =
-        std::fs::read_dir(crate::core::server_host::dir().join("servers"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| ServerLogs {
-                name: e.file_name().to_string_lossy().into_owned(),
-                dir: e.path(),
-            })
-            .collect();
-    let mut places = nevr::log_places();
-    for s in &servers {
-        if let Some(local) = crate::core::server_host::local_app_data(&s.name) {
-            places.extend(nevr::log_places_in(
-                &local,
-                &nevr::temp_for(&local),
-                &format!("server-{}.", s.name),
-            ));
-        }
-    }
-    collect_from(
-        &paths::log_dir(),
-        &places,
-        versions,
-        &servers,
-        SystemTime::now(),
-    )
+    collect_from(&paths::log_dir(), versions, SystemTime::now())
 }
 
 /// Pure: `text`'s newest part of at most `max` bytes, starting at a character, and at a
@@ -871,47 +760,19 @@ fn headline(
     format!("{now} Upload index: {sent} logs sent.{not} Every log found is named below.")
 }
 
-/// Pure: the index of a bundle: what it sends of the logs found, the crashes and their
-/// starts' logs, then every log found and what became of it. Each line starts with a time,
-/// as a log's do.
+/// Pure: the index of a bundle: what it sends of the logs found, then every log found and
+/// what became of it. Each line starts with a time, as a log's do.
 fn index(
     now: SystemTime,
     limits: &Limits,
     fates: &[(&Source, Fate)],
     skipped: &[Skipped],
-    sources: &[Source],
+    _sources: &[Source],
     sent: usize,
 ) -> String {
     let now = utc(now);
     let mut lines = vec![headline(now.as_str(), limits, fates, skipped, sent)];
     let path = |s: &Source| format!("{}/{}", s.kind.dir(), s.name);
-    let mut crashes: Vec<&Source> = sources
-        .iter()
-        .filter(|s| {
-            s.run.is_some()
-                && s.path
-                    .file_name()
-                    .is_some_and(|n| nevr::crash_run(&n.to_string_lossy()).is_some())
-        })
-        .collect();
-    crashes.sort_by_key(|s| std::cmp::Reverse(s.modified));
-    for c in crashes {
-        let run = c.run.as_deref().unwrap_or_default();
-        let start = sources.iter().find(|s| {
-            s.run.as_deref() == Some(run)
-                && s.path
-                    .file_name()
-                    .is_some_and(|n| nevr::is_run_log(&n.to_string_lossy()))
-        });
-        lines.push(format!(
-            "{} Crash of start {run}: {}; the start's log: {}",
-            utc(c.modified),
-            path(c),
-            start.map(path).unwrap_or_else(|| {
-                "not found (nEVR deletes its oldest logs as they grow)".into()
-            })
-        ));
-    }
     for (s, fate) in fates {
         let what = match fate {
             Fate::Sent(n, of, true) => {
@@ -1256,7 +1117,7 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
-        let found = collect_from(&logs, &[], &[v], &[], SystemTime::now());
+        let found = collect_from(&logs, &[v], SystemTime::now());
         let newest: Vec<_> = found
             .sources
             .iter()
@@ -1288,35 +1149,6 @@ mod tests {
             );
         }
         write(
-            &bin.join("logs/nevr-boot.jsonl"),
-            "{\"msg\":\"[NEVR.BOOT] up\"}\n",
-        );
-        let local = dir.path().join("local");
-        let nevr_logs = local.join("nevr/echovr/logs");
-        for i in 0..30 {
-            write(
-                &nevr_logs.join(format!("nevr-2026-10-04T10-00-{i:02}.000.jsonl")),
-                "{\"run\":\"1-a\",\"msg\":\"x\"}\n",
-            );
-        }
-        write(
-            &nevr_logs.join("nevr-bootstrap.jsonl"),
-            "{\"event\":\"versions\"}\n",
-        );
-        write(&local.join("EchoVR/logs/nevr-crash-9-z.txt"), "crash\n");
-        write(
-            &local.join("EchoVR/logs/MOVED-TO-NEVR-ROOT.txt"),
-            "Moved to C:\\users\\steamuser\\AppData\\Local\\nevr\\echovr\\logs\n",
-        );
-        write(
-            &local.join("EchoVR/logs/.credentials.json"),
-            "{\"refresh_token\":\"x\"}\n",
-        );
-        write(
-            &local.join("nevr/echovr/.credentials.json"),
-            "{\"refresh_token\":\"x\"}\n",
-        );
-        write(
             &bin.join("plugin_logs/EchoCombat/CombatBots/CombatBots.log"),
             "bots\n",
         );
@@ -1328,22 +1160,24 @@ mod tests {
             &bin.join("plugin_logs/NvrAssetPatches/patch.bin"),
             "not a log\n",
         );
+        for i in 0..25 {
+            write(
+                &bin.join(format!("plugin_logs/Extra/mod-2026-10-04-{i:02}.log")),
+                "info line\n",
+            );
+        }
+        write(&bin.join("plugin_logs/Extra/mod.dmp"), "MDMP");
+        let old = bin.join("plugin_logs/Extra/mod-old.log");
+        write(&old, "old\n");
+        age(&old, 20);
         write(
             &logs.join("quest/2026-10-03_10-00-00/r14logs/a.log"),
             "quest\n",
         );
         let quest = logs.join("quest/2026-10-03_10-00-00");
-        write(&quest.join("data/nevr-sentinel.log"), "{}\n");
-        write(&quest.join("data/nevr-crashes/c1.dmp.maps"), "maps\n");
         write(&quest.join("media/files/afk/afklog.0.txt"), "logcat\n");
         write(&quest.join("data/device_login.txt"), "secret\n");
-        let found = collect_from(
-            &logs,
-            &nevr::log_places_in(&local, &local.join("Temp"), ""),
-            &[v],
-            &[],
-            SystemTime::now(),
-        );
+        let found = collect_from(&logs, &[v], SystemTime::now());
         assert_eq!(
             names(&found, Kind::Launcher),
             ["EchoVR_Launcher.log"],
@@ -1353,40 +1187,27 @@ mod tests {
         assert_eq!(names(&found, Kind::Echo).len(), 7);
         assert_eq!(
             names(&found, Kind::Quest),
-            [
-                "quest.data.nevr-crashes.c1.dmp.maps",
-                "quest.data.nevr-sentinel.log",
-                "quest.media.files.afk.afklog.0.txt",
-                "quest.r14logs.a.log",
-            ],
+            ["quest.media.files.afk.afklog.0.txt", "quest.r14logs.a.log",],
             "never the Quest's sign-in"
         );
-        let rank = |name: &str| {
-            found
-                .sources
-                .iter()
-                .find(|s| s.name == name)
-                .map(|s| s.rank)
-        };
-        assert_eq!(
-            rank("quest.data.nevr-crashes.c1.dmp.maps"),
-            Some(Rank::Crash)
-        );
-        assert_eq!(rank("quest.data.nevr-sentinel.log"), Some(Rank::Key));
         let plugin = names(&found, Kind::Plugin);
-        assert_eq!(plugin.len(), 30 + 5, "{plugin:?}");
+        assert_eq!(plugin.len(), 25 + 2, "{plugin:?}");
         for n in [
-            "root.logs.nevr-bootstrap.jsonl",
-            "EchoVR.logs.nevr-crash-9-z.txt",
-            "pc-latest.logs.nevr-boot.jsonl",
+            "pc-latest.plugin_logs.Extra.mod-2026-10-04-00.log",
             "pc-latest.plugin_logs.EchoCombat.CombatBots.CombatBots.log",
             "pc-latest.plugin_logs.NvrAssetPatches.NvrAssetPatches.log",
         ] {
             assert!(plugin.contains(&n), "{n}: {plugin:?}");
         }
-        assert!(!plugin
+        assert!(!plugin.iter().any(|n| n.contains("patch.bin")));
+        assert!(found
+            .skipped
             .iter()
-            .any(|n| n.contains("credentials") || n.contains("patch.bin")));
+            .any(|s| s.name == "pc-latest.plugin_logs.Extra.mod.dmp" && s.why == DUMP));
+        assert!(found
+            .skipped
+            .iter()
+            .any(|s| s.name == "pc-latest.plugin_logs.Extra.mod-old.log" && s.why == OLD));
 
         let b = bundle(&found.sources, &found.skipped, &Limits::FALLBACK).unwrap();
         let t = text(&b);
@@ -1400,6 +1221,7 @@ mod tests {
             "{}",
             t.lines().take(40).collect::<Vec<_>>().join("\n")
         );
+        assert!(!t.contains("MDMP"));
         assert!(t.ends_with("END\n"));
         assert_eq!(t.matches("\nFILE ").count(), Limits::FALLBACK.max_files);
         assert_eq!((b.sent, b.found), (23, found.sources.len()));
@@ -1415,146 +1237,6 @@ mod tests {
         }
     }
 
-    /// A crash and the log of its start go first, whatever came after them; the rest is
-    /// named in the index. No more files than the service takes.
-    #[test]
-    fn sends_a_crash_and_its_start_first_within_the_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("local");
-        let logs = local.join("nevr/echovr/logs");
-        let crashed = logs.join("nevr-2026-10-31T00-00-45.000.jsonl");
-        write(
-            &crashed,
-            "{\"ts\":\"2026-10-31T00:00:45Z\",\"run\":\"68c0-1dd68cae112e7c4\",\"msg\":\"x\"}\n",
-        );
-        age(&crashed, 1);
-        let record = logs.join("nevr-crash-68c0-1dd68cae112e7c4.txt");
-        write(
-            &record,
-            "[NEVR.CRASH] crash record run=68c0-1dd68cae112e7c4\n",
-        );
-        age(&record, 1);
-        write(
-            &local
-                .join("nevr/echovr/crashes/nevr-crash-68c0-1dd68cae112e7c4-1.report.txt.rejected"),
-            "report\n",
-        );
-        write(&local.join("nevr/echovr/crashes/nevr-1234-1.dmp"), "MDMP");
-        for i in 0..100 {
-            write(
-                &logs.join(format!(
-                    "nevr-2026-10-31T01-{:02}-{:02}.000.jsonl",
-                    i / 60,
-                    i % 60
-                )),
-                &format!("{{\"run\":\"{i}-b\"}}\n"),
-            );
-        }
-        let old = logs.join("nevr-2026-10-01T00-00-00.000.jsonl");
-        write(&old, "{}\n");
-        age(&old, 20);
-        let found = collect_from(
-            &dir.path().join("logs"),
-            &nevr::log_places_in(&local, &local.join("Temp"), ""),
-            &[],
-            &[],
-            SystemTime::now(),
-        );
-        assert_eq!(
-            found.sources[..3]
-                .iter()
-                .filter(|s| s.rank == Rank::Crash)
-                .count(),
-            3
-        );
-        let limits = Limits {
-            max_files: 24,
-            ..Limits::FALLBACK
-        };
-        let b = bundle(&found.sources, &found.skipped, &limits).unwrap();
-        let t = text(&b);
-        assert_eq!(t.matches("\nFILE ").count(), 24);
-        assert_eq!(b.sent, 23);
-        assert!(t.contains("\nFILE plugin/root.logs.nevr-crash-68c0-1dd68cae112e7c4.txt "));
-        assert!(t.contains("\nFILE plugin/root.logs.nevr-2026-10-31T00-00-45.000.jsonl "));
-        assert!(t.contains(
-            "\nFILE plugin/root.crashes.nevr-crash-68c0-1dd68cae112e7c4-1.report.txt.rejected "
-        ));
-        assert!(t.contains(
-            "Crash of start 68c0-1dd68cae112e7c4: plugin/root.logs.nevr-crash-68c0-1dd68cae112e7c4.txt; the start's log: plugin/root.logs.nevr-2026-10-31T00-00-45.000.jsonl"
-        ), "{t}");
-        assert_eq!(
-            t.matches("over the service's limit of 24 files").count(),
-            102 - 22
-        );
-        assert!(t.contains(
-            "not sent plugin/root.crashes.nevr-1234-1.dmp 4 bytes: a crash dump, never sent"
-        ));
-        assert!(t.contains("not sent plugin/root.logs.nevr-2026-10-01T00-00-00.000.jsonl 3 bytes: older than 14 days"));
-        assert!(!t.contains("MDMP"));
-        assert!(t.contains(" Upload index: 23 logs sent. Not sent: 1 older than 14 days, 1 crash dump (never sent), 80 over the service's limits (24 files, "), "{t}");
-        assert_eq!(b.found, 23 + 80);
-    }
-
-    /// nEVR 6.x's folders besides its root's logs, and a Server host server's own.
-    #[test]
-    fn finds_nevr_6s_every_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("local");
-        let temp = local.join("Temp");
-        write(
-            &local.join("nevr/echovr/crashes/nevr-host-31568-1a2b-1.report.txt"),
-            "host\n",
-        );
-        write(&temp.join("nevr/echovr/logs/nevr-bootstrap.jsonl"), "{}\n");
-        write(
-            &local.join("nevr/installer/logs/nevr-install.jsonl"),
-            "{}\n",
-        );
-        write(
-            &local.join("nevr/echovr/plugin_logs/NvrContentOverlay/NvrContentOverlay.log"),
-            "overlay\n",
-        );
-        let v = version(&dir.path().join("pc"));
-        write(&v.bin_dir().join("nevr-31568-1.txt"), "fallback\n");
-        write(&v.bin_dir().join("BugSplat64.dll"), "MZ");
-        let server = dir.path().join("servers/echo-1");
-        write(&server.join("console.log"), "console\n");
-        let server_bin =
-            crate::core::server_host::farm::bin_in(&crate::core::server_host::farm_root(&server));
-        write(&server_bin.join("logs/nevr-boot.jsonl"), "{}\n");
-        let server_local = dir.path().join("server-local");
-        write(
-            &server_local.join("nevr/echovr/logs/nevr-2026-10-31T00-00-00.000.jsonl"),
-            "{}\n",
-        );
-        let mut places = nevr::log_places_in(&local, &temp, "");
-        places.extend(nevr::log_places_in(&server_local, &temp, "server-echo-1."));
-        let found = collect_from(
-            &dir.path().join("logs"),
-            &places,
-            &[v],
-            &[ServerLogs {
-                name: "echo-1".into(),
-                dir: server,
-            }],
-            SystemTime::now(),
-        );
-        assert_eq!(
-            names(&found, Kind::Plugin),
-            [
-                "installer.logs.nevr-install.jsonl",
-                "pc-latest.nevr-31568-1.txt",
-                "root.crashes.nevr-host-31568-1a2b-1.report.txt",
-                "root.plugin_logs.NvrContentOverlay.NvrContentOverlay.log",
-                "server-echo-1-console.log",
-                "server-echo-1.logs.nevr-boot.jsonl",
-                "server-echo-1.root.logs.nevr-2026-10-31T00-00-00.000.jsonl",
-                "temp.logs.nevr-bootstrap.jsonl",
-            ]
-        );
-    }
-
     /// Over the byte budget the last ones give way first, a crash's last; never more than
     /// the service takes.
     #[test]
@@ -1567,7 +1249,7 @@ mod tests {
             age(&p, days);
             p
         };
-        let crash = put("nevr-crash-1-a.txt", 600, 3);
+        let crash = put("crash-record.txt", 600, 3);
         let newest = put("new.log", 600, 0);
         let older = put("old.log", 600, 2);
         let source = |path: PathBuf, rank| Source {
@@ -1581,7 +1263,7 @@ mod tests {
         };
         let sources = [
             source(older, Rank::Rest),
-            source(crash, Rank::Crash),
+            source(crash, Rank::Key),
             source(newest, Rank::Rest),
         ];
         let limits = Limits {
@@ -1592,7 +1274,7 @@ mod tests {
         let b = bundle(&sources, &[], &limits).unwrap();
         assert!(b.bytes.len() <= limits.max_body, "{}", b.bytes.len());
         let t = text(&b);
-        assert!(t.contains("FILE plugin/nevr-crash-1-a.txt 600000\n"));
+        assert!(t.contains("FILE plugin/crash-record.txt 600000\n"));
         let sent: usize = t
             .split("FILE plugin/new.log ")
             .nth(1)

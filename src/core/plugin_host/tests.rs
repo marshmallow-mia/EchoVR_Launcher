@@ -265,3 +265,96 @@ fn the_relay_account_is_filled_in_by_the_launcher() {
         json!({"displayname": "mia", "password": "pw", "x": ["pw"]})
     );
 }
+
+#[test]
+fn rust_server_host_plugin_is_signed_and_enforces_ui_constraints() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/plugins/rust-server-host");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rust-server-host");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["plugin.json", "plugin.wasm", "plugin.sig", "README.md"] {
+        std::fs::copy(src_dir.join(f), dir.join(f)).unwrap();
+    }
+    let installed = plugins::read_one(&dir).expect("rust-server-host plugin reads cleanly");
+    assert_eq!(installed.page.id, "rust-server-host");
+    assert!(
+        installed.first_party,
+        "rust-server-host plugin.sig must verify against PLUGIN_KEYS"
+    );
+    assert!(installed.needs.services.contains("server-host"));
+
+    let mut granted = Permissions::default();
+    granted.services.insert("server-host".into());
+    let spec = Spec {
+        page: installed.page.clone(),
+        dir: installed.dir.clone(),
+        first_party: installed.first_party,
+    };
+    let r = started(spec, granted);
+    let page = next_page(&r, Duration::from_secs(20)).expect("initial Servers page");
+
+    // Tabs must include Doctor and must NOT include Balance.
+    let tabs = page
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Tabs(t) if t.id == "main_tabs" => Some(t),
+            _ => None,
+        })
+        .expect("main_tabs present");
+    assert_eq!(
+        tabs.labels,
+        vec!["Servers", "Games", "Console", "Settings", "Doctor"]
+    );
+    assert!(
+        !tabs
+            .labels
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("balance")),
+        "Balance tab must not be present"
+    );
+
+    // Frame rate must be 2 radio buttons: 120 Hz and 180 Hz.
+    let hz = page
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Choice(c) if c.id == "radio:frame_hz" => Some(c),
+            _ => None,
+        })
+        .expect("radio:frame_hz present on Servers tab");
+    assert_eq!(
+        hz.options,
+        vec![
+            ("120".to_string(), "120 Hz".to_string()),
+            ("180".to_string(), "180 Hz".to_string()),
+        ]
+    );
+
+    // Games tab: cheat checks must be strictly Log or Enforce (no Off, no Balance).
+    r.event(UiEvent::Tab("main_tabs".into(), 1));
+    let games = next_page(&r, Duration::from_secs(5)).expect("Games tab page");
+    let cheat = games
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Choice(c) if c.id == "radio:cheat_checks" => Some(c),
+            _ => None,
+        })
+        .expect("radio:cheat_checks present on Games tab");
+    assert_eq!(
+        cheat.options,
+        vec![
+            ("log".to_string(), "Log".to_string()),
+            ("enforce".to_string(), "Enforce".to_string()),
+        ]
+    );
+
+    // Doctor tab: renders the doctor checks table.
+    r.event(UiEvent::Tab("main_tabs".into(), 4));
+    let doctor = next_page(&r, Duration::from_secs(5)).expect("Doctor tab page");
+    assert!(doctor
+        .nodes
+        .iter()
+        .any(|n| matches!(n, Node::Table(t) if t.id == "doctor")));
+}

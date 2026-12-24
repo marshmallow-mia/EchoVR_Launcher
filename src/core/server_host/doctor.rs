@@ -1,42 +1,42 @@
-//! The Doctor: what a server needs, checked one by one, each with what fixes it. After
-//! evr-docker's (`internal/core/doctor.go`), for a desktop: the game and its nEVR, Proton
-//! on Linux, the account, free disk, the ports, the public address, and on Windows the
-//! firewall.
+//! Server Host Doctor: checks what Echo-RS needs on this PC and offers one-click fixes
+//! (downloading Echo-RS, opening account/connection setup, or opening UDP ports in Windows
+//! Firewall).
 
-use std::net::{TcpListener, UdpSocket};
+use std::net::UdpSocket;
 
-use super::{account, Config, SignIn};
-use crate::core::launcher::store::LauncherState;
-use crate::core::launcher::{mods, nevr};
+use serde::Serialize;
 
-/// Free disk wanted where the servers' folders are (their copies of `bin/win10`).
-const DISK_MIN: u64 = 8 * 1024 * 1024 * 1024;
+use super::{
+    account_on_file, guilds_on_file, parse_tunnels, server_binary, updater, BackendState, Config,
+    SignIn,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The Windows Firewall rule name used by `core::elevation::allow_server_ports`.
+pub const FIREWALL_RULE: &str = "Echo VR servers (Echo VR Launcher)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Level {
     Good,
     Warn,
     Bad,
 }
 
-/// What fixes a check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+/// One-click fix action for a Doctor check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "ports", rename_all = "snake_case")]
 pub enum Fix {
     None,
-    /// The Account part of the page.
+    /// Download and install `echo-rust-server` from GitHub releases.
+    DownloadServer,
+    /// Jump to Connection / Account setup.
     SignIn,
-    /// Play's PLAY or Settings (install, update); Install in host-only mode.
-    Game,
-    /// Linux: GE-Proton, which the servers run through, set up by the launcher.
-    Proton,
-    /// Windows: the firewall rule for these ports (through the admin helper).
+    /// Windows: open these UDP ports in Windows Firewall via the admin helper.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Firewall(Vec<u16>),
-    /// Windows: the servers' folder out of Windows Security's scans.
-    Defender,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub name: &'static str,
     pub level: Level,
@@ -53,305 +53,220 @@ fn check(name: &'static str, level: Level, text: impl Into<String>, fix: Fix) ->
     }
 }
 
-/// Runs every check (it takes a few seconds: EchoVRCE and the public address are asked).
-pub fn run(c: &Config, running: &[String]) -> Vec<Check> {
-    let mut out = Vec::new();
-    let state = LauncherState::load();
-    match c.version_in(&state) {
-        None => out.push(check(
-            "Game",
-            Level::Bad,
-            "No live build is installed (event builds can't host servers).",
-            Fix::Game,
-        )),
-        Some(v) => {
-            let bin = v.bin_dir();
-            let dll = std::fs::read(bin.join("BugSplat64.dll")).ok();
-            match dll.as_deref().and_then(nevr::version_in) {
-                Some(ver) if mods::nevr_in(&bin) => out.push(check(
-                    "Game",
-                    Level::Good,
-                    format!("{} with nEVR {ver}.", v.name),
-                    Fix::None,
-                )),
-                _ => out.push(check(
-                    "Game",
-                    Level::Bad,
-                    format!("{} has no nEVR in its slot: update it to nEVR.", v.name),
-                    Fix::Game,
-                )),
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    out.extend(linux_checks());
-    if cfg!(target_os = "linux") {
-        if crate::core::linux::echoxr::proton_script().is_file() {
-            out.push(check(
-                "Proton",
-                Level::Good,
-                "GE-Proton is set up.",
-                Fix::None,
-            ));
-        } else {
-            out.push(check(
-                "Proton",
-                Level::Bad,
-                "GE-Proton isn't set up yet: the servers run through it.",
-                Fix::Proton,
-            ));
-        }
-    }
-    out.push(account_check(c, c.by_code(&state)));
-    out.push(disk_check());
-    out.extend(port_checks(c, running));
-    out.push(public_ip_check(c));
+/// Runs every Doctor check (may contact an IP lookup service; run on a background thread).
+pub fn run(cfg: &Config, running: bool) -> Vec<Check> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut out = vec![
+        binary_check(),
+        connection_check(cfg),
+        ports_check(cfg, running),
+        network_check(cfg),
+    ];
     #[cfg(windows)]
-    {
-        out.push(firewall_check(c));
-        if let Some(c) = defender_check(c) {
-            out.push(c);
-        }
+    if !cfg.use_playit {
+        out.push(firewall_check(cfg));
     }
     out
 }
 
-/// Windows: a server's copy of nEVR that went missing (Windows Security takes it away on
-/// some PCs).
-#[cfg(windows)]
-fn defender_check(c: &Config) -> Option<Check> {
-    let gone: Vec<&str> = c
-        .servers
-        .iter()
-        .filter(|s| {
-            let bin = super::farm::bin_in(&super::farm_root(&s.dir()));
-            bin.is_dir()
-                && (!bin.join(mods::SLOT).is_file()
-                    || matches!(
-                        mods::slot_facts(&bin).0,
-                        mods::Loader::NevrIncomplete { .. }
-                    ))
-        })
-        .map(|s| s.name.as_str())
-        .collect();
-    (!gone.is_empty()).then(|| {
-        check(
-            "Windows Security",
-            Level::Bad,
-            format!(
-                "nEVR (BugSplat64.dll or nevr-runtime.dll) was taken out of {}'s folder: let Windows Security leave the servers' folder alone.",
-                gone.join(", ")
-            ),
-            Fix::Defender,
-        )
-    })
-}
-
-/// Pure: whether glibc `version` ("2.36") is at least `major.minor`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn glibc_at_least(version: &str, major: u32, minor: u32) -> bool {
-    let mut parts = version
-        .trim()
-        .split('.')
-        .map(|p| p.parse::<u32>().unwrap_or(0));
-    let (a, b) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    (a, b) >= (major, minor)
-}
-
-/// Linux: what the launcher's GE-Proton needs from the system: glibc 2.38 or newer (its
-/// Wine won't load on older ones, such as Debian 12), 32-bit glibc (its Wine's preloader),
-/// and the Vulkan loader (its start script loads it even for a server).
-#[cfg(target_os = "linux")]
-fn linux_checks() -> Vec<Check> {
-    let mut out = Vec::new();
-    let glibc = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }
-        .to_string_lossy()
-        .into_owned();
-    if !glibc_at_least(&glibc, 2, 38) {
-        out.push(check(
-            "System",
-            Level::Bad,
-            format!("This system's glibc is {glibc}: GE-Proton needs 2.38 or newer (Debian 13, Ubuntu 24.04, Fedora 39 and newer)."),
-            Fix::None,
-        ));
-    }
-    out.extend(loader32_check(std::path::Path::new(LOADER32).exists()));
-    let name = std::ffi::CString::new("libvulkan.so.1").unwrap_or_default();
-    let h = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) };
-    if h.is_null() {
-        out.push(check(
-            "Vulkan",
-            Level::Bad,
-            "The Vulkan loader (libvulkan.so.1) is missing: Proton won't start without it. Install it (libvulkan1 or vulkan-loader).",
-            Fix::None,
-        ));
-    } else {
-        unsafe { libc::dlclose(h) };
-    }
-    out
-}
-
-/// The 32-bit programs' loader, where every Linux has it once it runs them.
-#[cfg(target_os = "linux")]
-const LOADER32: &str = "/lib/ld-linux.so.2";
-
-/// Pure: GE-Proton's Wine starts each program through its 32-bit preloader, so without
-/// 32-bit glibc (as on a server system with no Steam) every server ends at once with
-/// "/lib/ld-linux.so.2: could not open" and starts again.
-#[cfg(target_os = "linux")]
-fn loader32_check(there: bool) -> Option<Check> {
-    (!there).then(|| {
-        check(
-            "32-bit",
-            Level::Bad,
-            "32-bit glibc is missing: GE-Proton's Wine won't start without it. Install it (libc6-i386 on Debian and Ubuntu, glibc.i686 on Fedora, lib32-glibc on Arch).",
-            Fix::None,
-        )
-    })
-}
-
-fn account_check(c: &Config, by_code: bool) -> Check {
-    match c.account.sign_in {
-        SignIn::None if by_code => {
-            let n = account::signed_in_by_code(c);
-            let text = match (n, c.servers.len()) {
-                (_, 0) => "No account needed: each server shows a code the first time it starts; approve it (APPROVE) signed in on echovrce.com as the servers' account.".to_string(),
-                (n, all) if n >= all => "Each server signs in as the account that approved its code.".to_string(),
-                (n, all) => format!("{n} of {all} servers signed in by their code; the others show one when they start: approve it (APPROVE) signed in on echovrce.com as the servers' account."),
-            };
-            check("Account", Level::Good, text, Fix::None)
+fn binary_check() -> Check {
+    match server_binary() {
+        Some(path) => {
+            let tag = updater::installed_tag()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            check(
+                "Echo-RS",
+                Level::Good,
+                format!("echo-rust-server{tag} is installed at {}.", path.display()),
+                Fix::None,
+            )
         }
-        SignIn::None => check(
-            "Account",
+        None => check(
+            "Echo-RS",
             Level::Bad,
-            "The servers have no account yet (from nEVR 6.9.0 on they need none: update the game, or sign them in).",
-            Fix::SignIn,
+            "echo-rust-server isn't downloaded yet.",
+            Fix::DownloadServer,
         ),
-        sign_in => match account::session(c) {
-            Ok(t) => {
-                let guilds = account::host_guilds(&t.token);
-                let who = match c.account.username.as_str() {
-                    "" => c.account.discord_id.clone(),
-                    u => u.to_string(),
+    }
+}
+
+fn connection_check(cfg: &Config) -> Check {
+    match cfg.sign_in {
+        SignIn::Discord => match account_on_file() {
+            Some(acc) => {
+                let who = if acc.username.is_empty() {
+                    acc.discord_id.clone()
+                } else {
+                    acc.username.clone()
                 };
-                let text = match (sign_in, guilds.is_empty()) {
-                    (SignIn::Password, false) => {
-                        format!("Signs in as {who}; may host for {} guild(s).", guilds.len())
-                    }
-                    (SignIn::Password, true) => format!(
-                        "Signs in as {who}, but no guild gave it the server host role: it hosts public matches only."
-                    ),
-                    _ => format!("Signs in as {who} (linked)."),
+                let host_count = guilds_on_file()
+                    .map(|g| g.iter().filter(|x| x.host).count())
+                    .unwrap_or(0);
+                let extra = if host_count > 0 {
+                    format!(" Host role in {host_count} guild(s).")
+                } else {
+                    String::new()
                 };
-                check("Account", Level::Good, text, Fix::None)
+                check(
+                    "Connection",
+                    Level::Good,
+                    format!("Signed in to EchoVRCE as {who}.{extra}"),
+                    Fix::None,
+                )
             }
-            Err(e) => check("Account", Level::Bad, format!("{e:#}"), Fix::SignIn),
+            None => check(
+                "Connection",
+                Level::Bad,
+                "Not signed in to EchoVRCE. Sign in with Discord or use your launcher account.",
+                Fix::SignIn,
+            ),
         },
-    }
-}
-
-fn disk_check() -> Check {
-    let dir = super::dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let free = disks
-        .list()
-        .iter()
-        .filter(|d| dir.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space());
-    match free {
-        Some(f) if f < DISK_MIN => check(
-            "Disk",
-            Level::Warn,
+        SignIn::Config => match cfg.parse_backend(false) {
+            BackendState::Ok(url) => check(
+                "Connection",
+                Level::Good,
+                format!("Custom backend configured ({}).", super::redact(&url)),
+                Fix::None,
+            ),
+            BackendState::Empty => check(
+                "Connection",
+                Level::Bad,
+                "No backend config pasted yet.",
+                Fix::SignIn,
+            ),
+            BackendState::Bad(e) => check("Connection", Level::Bad, e, Fix::SignIn),
+        },
+        SignIn::Builtin => check(
+            "Connection",
+            Level::Good,
             format!(
-                "{} GB free where the servers' folders are: each server keeps a copy of the game's bin folder.",
-                f / (1024 * 1024 * 1024)
+                "Standalone LAN server (bind {}, no external account required).",
+                cfg.builtin_bind.trim()
             ),
             Fix::None,
         ),
-        Some(f) => check(
-            "Disk",
-            Level::Good,
-            format!("{} GB free.", f / (1024 * 1024 * 1024)),
-            Fix::None,
-        ),
-        None => check("Disk", Level::Warn, "Couldn't tell the free disk space.", Fix::None),
     }
 }
 
-/// Pure-ish: whether `port` can be bound (UDP and TCP) on this PC.
-pub fn port_free(port: u16) -> bool {
-    UdpSocket::bind(("0.0.0.0", port)).is_ok() && TcpListener::bind(("0.0.0.0", port)).is_ok()
-}
-
-fn port_checks(c: &Config, running: &[String]) -> Vec<Check> {
-    let mut out = Vec::new();
-    let taken: Vec<String> = c
-        .servers
-        .iter()
-        .filter(|s| !running.contains(&s.name))
-        .filter(|s| !port_free(s.port))
-        .map(|s| format!("{} ({})", s.port, s.name))
-        .collect();
-    if c.servers.is_empty() {
-        return out;
-    }
-    if taken.is_empty() {
-        out.push(check(
-            "Ports",
-            Level::Good,
-            "The stopped servers' ports are free.",
-            Fix::None,
-        ));
-    } else {
-        out.push(check(
-            "Ports",
+fn ports_check(cfg: &Config, running: bool) -> Check {
+    if cfg.udp_last() > 65535 {
+        return check(
+            "UDP Ports",
             Level::Bad,
             format!(
-                "In use by another program: {}. Give the server another port.",
+                "UDP port range {}–{} runs past 65535.",
+                cfg.udp_port,
+                cfg.udp_last()
+            ),
+            Fix::None,
+        );
+    }
+    let ports = cfg.udp_ports();
+    if running {
+        return check(
+            "UDP Ports",
+            Level::Good,
+            format!(
+                "Using UDP {}–{} ({} game server{}).",
+                cfg.udp_port,
+                cfg.udp_last(),
+                ports.len(),
+                if ports.len() == 1 { "" } else { "s" }
+            ),
+            Fix::None,
+        );
+    }
+    let taken: Vec<String> = ports
+        .iter()
+        .copied()
+        .filter(|&p| UdpSocket::bind(("0.0.0.0", p)).is_err())
+        .map(|p| p.to_string())
+        .collect();
+    if taken.is_empty() {
+        check(
+            "UDP Ports",
+            Level::Good,
+            format!(
+                "UDP {}–{} are free on this PC.",
+                cfg.udp_port,
+                cfg.udp_last()
+            ),
+            Fix::None,
+        )
+    } else {
+        check(
+            "UDP Ports",
+            Level::Bad,
+            format!(
+                "UDP port(s) already in use by another program: {}.",
                 taken.join(", ")
             ),
             Fix::None,
-        ));
+        )
     }
-    out
 }
 
-fn public_ip_check(c: &Config) -> Check {
+fn network_check(cfg: &Config) -> Check {
+    if cfg.use_playit {
+        return match parse_tunnels(&cfg.playit_tunnels) {
+            Ok(t) if t.is_empty() => check(
+                "Network",
+                Level::Bad,
+                "playit.gg is enabled, but no tunnel addresses are entered.",
+                Fix::None,
+            ),
+            Ok(t) => check(
+                "Network",
+                Level::Good,
+                format!(
+                    "playit.gg configured with {} tunnel address(es). Keep the playit agent running while hosting.",
+                    t.len()
+                ),
+                Fix::None,
+            ),
+            Err(e) => check("Network", Level::Bad, format!("playit.gg: {e}"), Fix::None),
+        };
+    }
+    if cfg.sign_in == SignIn::Builtin {
+        return check(
+            "Network",
+            Level::Good,
+            "Standalone LAN mode: players on your network connect directly to your LAN IP.",
+            Fix::None,
+        );
+    }
     let ip = ["https://api.ipify.org", "https://ifconfig.me/ip"]
         .iter()
         .find_map(|u| crate::core::http::get_text(u).ok())
         .map(|t| t.trim().to_string())
         .filter(|t| t.parse::<std::net::IpAddr>().is_ok());
-    let ports: Vec<String> = c.servers.iter().map(|s| s.port.to_string()).collect();
+    let upnp = if cfg.upnp {
+        "UPnP is enabled to open ports automatically; if your router ignores UPnP, forward"
+    } else {
+        "UPnP is off: forward"
+    };
     match ip {
         Some(ip) => check(
-            "Address",
+            "Network",
             Level::Good,
             format!(
-                "This PC is {ip} on the internet. Forward each server's port (UDP and TCP) to this PC with the same number outside{}: EchoVRCE checks it when a server registers.",
-                if ports.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", ports.join(", "))
-                }
+                "Public IP is {ip}. {upnp} UDP {}–{} to this PC.",
+                cfg.udp_port,
+                cfg.udp_last()
             ),
             Fix::None,
         ),
         None => check(
-            "Address",
+            "Network",
             Level::Warn,
-            "Couldn't tell this PC's address on the internet.",
+            "Couldn't detect this PC's public IP address.",
             Fix::None,
         ),
     }
 }
 
-/// The firewall rule's name (Windows).
-pub const FIREWALL_RULE: &str = "Echo VR servers (Echo VR Launcher)";
-
-/// Pure: the ports in `netsh … show rule` output's `LocalPort:` lines.
+/// Pure: parses `LocalPort:` entries from `netsh advfirewall firewall show rule`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn rule_ports(text: &str) -> Vec<u16> {
     text.lines()
@@ -362,10 +277,15 @@ pub fn rule_ports(text: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn firewall_check(c: &Config) -> Check {
-    let ports: Vec<u16> = c.servers.iter().map(|s| s.port).collect();
-    if ports.is_empty() {
-        return check("Firewall", Level::Good, "No servers yet.", Fix::None);
+fn firewall_check(cfg: &Config) -> Check {
+    let ports = cfg.udp_ports();
+    if ports.is_empty() || cfg.udp_last() > 65535 {
+        return check(
+            "Firewall",
+            Level::Warn,
+            "Fix the UDP port range before checking Windows Firewall.",
+            Fix::None,
+        );
     }
     let out = crate::core::process::command("netsh")
         .args(["advfirewall", "firewall", "show", "rule"])
@@ -383,29 +303,35 @@ fn firewall_check(c: &Config) -> Check {
         check(
             "Firewall",
             Level::Good,
-            "Windows Firewall lets the servers' ports in.",
+            format!(
+                "Windows Firewall allows UDP {}–{}.",
+                cfg.udp_port,
+                cfg.udp_last()
+            ),
             Fix::None,
         )
     } else {
+        let preview = if missing.len() > 6 {
+            format!(
+                "{} port(s) ({}–{})",
+                missing.len(),
+                cfg.udp_port,
+                cfg.udp_last()
+            )
+        } else {
+            missing
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         check(
             "Firewall",
             Level::Warn,
-            format!(
-                "Windows Firewall may block port(s) {}.",
-                missing
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            format!("Windows Firewall may block port(s): {preview}."),
             Fix::Firewall(ports),
         )
     }
-}
-
-/// The servers' folders, for Windows Security's exclusions.
-pub fn servers_folder() -> std::path::PathBuf {
-    super::dir().join("servers")
 }
 
 #[cfg(test)]
@@ -413,26 +339,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tells_an_old_glibc() {
-        assert!(glibc_at_least("2.38", 2, 38));
-        assert!(glibc_at_least("2.41", 2, 38));
-        assert!(!glibc_at_least("2.36", 2, 38));
-        assert!(glibc_at_least("3.0", 2, 38));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn tells_missing_32_bit_glibc() {
-        assert_eq!(loader32_check(true), None);
-        let c = loader32_check(false).unwrap();
-        assert_eq!((c.level, c.fix), (Level::Bad, Fix::None));
-        assert!(c.text.contains("libc6-i386"));
-    }
-
-    #[test]
-    fn reads_the_firewall_rules_ports() {
-        let text = "Rule Name:   Echo VR servers (Echo VR Launcher)\n----\nProtocol:  UDP\nLocalPort:   6792,6793\n\nProtocol: TCP\nLocalPort: 6792\n";
-        assert_eq!(rule_ports(text), vec![6792, 6793, 6792]);
+    fn reads_firewall_rule_ports() {
+        let text = "Rule Name:   Echo VR servers (Echo VR Launcher)\n----\nProtocol:  UDP\nLocalPort:   6792,6793\n";
+        assert_eq!(rule_ports(text), vec![6792, 6793]);
         assert!(rule_ports("No rules match the specified criteria.").is_empty());
     }
 }

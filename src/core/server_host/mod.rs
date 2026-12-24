@@ -1,254 +1,246 @@
-//! Echo VR game servers on this PC (the Server host plugin's page): each server runs the
-//! live build with nEVR in a game folder of its own (`farm`), signs in as the server
-//! account, registers with EchoVRCE and is started again after every match. The servers
-//! run in a process of their own (`EchoVR_Launcher --server-host`, `supervisor`), so they
-//! stay up while the window is closed; the window reads what they do from files.
+//! Standalone Echo VR game server hosting powered by Echo-RS (`echo-rust-server`).
 //!
-//! The way they run follows Mia's Linux servers (Echo-VR-Server-on-Docker): the runtime's
-//! quirks (a port it ignores, a hang after Ctrl+C, a match per run) are handled the same
-//! way. On Windows the game runs as it is, on Linux through the launcher's GE-Proton, each
-//! server in a Wine prefix of its own.
+//! Replaces client-based server hosting (`echovr.exe -server -headless` / nEVR) with
+//! Echo-RS's all-Rust server binary, managed as a supervised background process
+//! (`EchoVR_Launcher --server-host`) with graceful `drain` auto-updates, live match
+//! inspection (`--status-file`), live stdin controls (`frame-hz`, `servers`, `drain`),
+//! `.butter` replay recording & replay-bot uploads, Doctor checks, and desktop/Discord
+//! webhook alerts.
 
-pub mod account;
 pub mod autostart;
-pub mod config;
 pub mod doctor;
-pub mod events;
-pub mod farm;
 pub mod notify;
 pub mod proc;
+pub mod replays;
 pub mod status;
 pub mod supervisor;
+pub mod updater;
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use super::launcher::store::{InstalledVersion, LauncherState};
-use super::paths;
+use crate::core::echovrce::{self, Tokens};
+use crate::core::paths;
 
-/// The supervisor's flag.
+/// Background supervisor flag.
 pub const FLAG: &str = "--server-host";
-/// The plugin whose page this is (its `plugin.json` says `"builtin": "server-host"`).
-pub const PLUGIN_ID: &str = "server-host";
-
-/// EchoVRCE's services, the defaults: the ones Mia's live servers (evr-docker) sign in and
-/// register with, with a linked account (nEVR 5.4) and with a password alike. Without a
-/// `socket_uri` a server never signs in at all; `wss://…:443/nevr` turns a linked account's
-/// login away (no Bearer token: "service unavailable").
-pub const SOCKET_URI: &str = "ws://g.echovrce.com:80/spr";
-pub const SERVERDB_URI: &str = "ws://g.echovrce.com:80/nevr";
-pub const HTTP_URI: &str = "https://g.echovrce.com:7350";
-/// EchoVRCE's public keys: every game build carries them.
-pub const HTTP_KEY: &str = "1c65a082-6712-4a02-8c6d-23d5c32f7409";
-pub const SERVER_KEY: &str = "65675147-2a31-40e3-be21-98704de1b027";
-
-/// The first server's port; the next ones count up from it.
+/// Default EchoVRCE ServerDB upstream for Discord device-auth sign-in.
+pub const UPSTREAM_ECHOVRCE: &str = "ws://g.echovrce.com:80/nevr";
+/// Supported Echo-RS simulation frame rates (strictly 120 Hz or 180 Hz).
+#[allow(dead_code)]
+pub const FRAME_RATES: [u16; 2] = [120, 180];
+/// First UDP port by default; instance `i` uses `udp_port + i`.
 pub const FIRST_PORT: u16 = 6792;
-/// The game's HTTP API (`-httpport`, on 127.0.0.1) sits this far above the server's port.
-pub const HTTP_PORT_OFFSET: u16 = 1000;
-pub const TICK_RATE: u32 = 120;
-/// At most this many servers.
-pub const MAX_SERVERS: usize = 32;
+/// Maximum simultaneous game servers supported by Echo-RS.
+pub const MAX_SERVERS: u16 = 128;
 
-/// Snapshots: made-up servers in a folder of their own instead.
-static SNAP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+pub const MODES: &[(&str, &str)] = &[
+    ("echo_arena", "Arena (public)"),
+    ("echo_arena_private", "Arena (private)"),
+    ("echo_arena_public_ai", "Arena vs AI"),
+    ("echo_arena_practice", "Arena practice"),
+    ("echo_combat", "Combat (public)"),
+    ("echo_combat_private", "Combat (private)"),
+    ("social_2.0", "Social lobby"),
+    ("social_2.0_private", "Social lobby (private)"),
+];
 
-/// A server was to start but no Echo VR it can run is installed: the window asks whether
-/// to install it.
-static GAME_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const MAPS: &[(&str, &str)] = &[
+    ("mpl_arena_a", "Arena"),
+    ("mpl_lobby_b2", "Lobby"),
+    ("mpl_combat_dyson", "Dyson"),
+    ("mpl_combat_combustion", "Combustion"),
+    ("mpl_combat_fission", "Fission"),
+    ("mpl_combat_gauss", "Gauss"),
+];
 
-/// Notes that a start found no Echo VR to run (see [`take_game_wanted`]).
-pub fn want_game() {
-    GAME_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether a start found no Echo VR to run since the last call.
-pub fn take_game_wanted() -> bool {
-    GAME_WANTED.swap(false, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Snapshots: the servers' files are in `dir` from now on (not the player's).
-pub fn snap_dir(dir: PathBuf) {
-    let _ = SNAP_DIR.set(dir);
-}
-
-/// Where everything of the servers is: `<data>/server-host`.
+/// Root folder for Server Host data: `<data>/server-host`.
 pub fn dir() -> PathBuf {
-    match SNAP_DIR.get() {
-        Some(d) => d.clone(),
-        None => paths::data_dir().join("server-host"),
-    }
+    paths::data_dir().join("server-host")
 }
 
-/// The servers and their settings.
 pub fn config_path() -> PathBuf {
-    dir().join("servers.json")
+    dir().join("config.json")
 }
 
-/// A server's own folder: its game folder (`root`), status, console log, control file.
-pub fn server_dir(name: &str) -> PathBuf {
-    dir().join("servers").join(name)
+pub fn account_path() -> PathBuf {
+    dir().join("echovrce-account.json")
 }
 
-/// A server's game folder, in its folder `dir`.
-pub fn farm_root(dir: &Path) -> PathBuf {
-    dir.join("root")
+pub fn guilds_path() -> PathBuf {
+    dir().join("echovrce-account-guilds.json")
 }
 
-/// Its `_local` (config, sign-in).
-pub fn farm_local(dir: &Path) -> PathBuf {
-    farm_root(dir).join("_local")
+pub fn live_status_path() -> PathBuf {
+    dir().join("server-status.json")
 }
 
-/// Server `name`'s `%LOCALAPPDATA%`: on Windows its own (in its folder), on Linux its
-/// prefix's.
-pub fn local_app_data(name: &str) -> Option<PathBuf> {
-    let compat = crate::core::linux::echoxr::server_compat_data(&format!("host-{name}"));
-    supervisor::local_app_data(&server_dir(name).join("appdata"), &compat)
+pub fn data_dir() -> PathBuf {
+    dir().join("server-data")
 }
 
-/// Server `name`'s nEVR root, where nEVR 5.13 on keeps its sign-in (6.9.0 on also the one
-/// its code got).
-pub fn nevr_root(name: &str) -> Option<PathBuf> {
-    local_app_data(name).map(|l| super::launcher::nevr_root::root_in(&l))
+pub fn logs_dir() -> PathBuf {
+    dir().join("logs")
 }
 
-/// Whether the nEVR of `v` signs a server without an account in by a code it shows
-/// (6.9.0 on): the servers need no account then.
-pub fn signs_in_by_code(v: &InstalledVersion) -> bool {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    // The page asks every few seconds: a runtime is read once (again when it changes).
-    type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, bool)>;
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-    let runtime = super::launcher::nevr::runtime_path(&v.bin_dir());
-    let Ok(meta) = std::fs::metadata(&runtime) else {
-        return false;
-    };
-    let key = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
-    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    let seen = seen.get_or_insert_with(HashMap::new);
-    if let Some(&(m, l, yes)) = seen.get(&runtime) {
-        if (m, l) == key {
-            return yes;
+pub fn bin_dir() -> PathBuf {
+    dir().join("bin")
+}
+
+pub fn server_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "echo-rust-server.exe"
+    } else {
+        "echo-rust-server"
+    }
+}
+
+/// Locates the managed `echo-rust-server` executable (or debug override `ECHORS_BINARY`).
+pub fn server_binary() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(p) = std::env::var("ECHORS_BINARY") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
         }
     }
-    let yes =
-        std::fs::read(&runtime).is_ok_and(|b| super::launcher::nevr::signs_servers_in_by_code(&b));
-    seen.insert(runtime, (key.0, key.1, yes));
-    yes
+    let managed = bin_dir().join(server_exe_name());
+    managed.is_file().then_some(managed)
 }
 
-/// One game server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Atomically writes sensitive files with owner-only permissions (`0600` on Unix).
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+    }
+    let part = path.with_extension("part");
+    std::fs::write(&part, data).with_context(|| format!("write {}", part.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&part, path).with_context(|| format!("replace {}", path.display()))
+}
+
+// ---- Secrets (pasted config JSON & Discord webhook) ----
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct Server {
-    /// Its name: lowercase letters, digits and `-` (also its folder's).
-    pub name: String,
-    /// Its UDP port (and TCP): forwarded 1:1 to this PC.
-    pub port: u16,
-    /// It should run (Start / Stop).
-    pub run: bool,
-    /// Where it registers (`uwu`, `euw`, …), comma-separated; empty: EchoVRCE's default.
-    pub regions: String,
-    /// The guilds it hosts for (ids), comma-separated; empty: any.
-    pub guilds: String,
-    /// Frames per second (10-1000).
-    pub tick_rate: u32,
-    /// Seconds an empty server stays in its match before going back to the lobby (0: off).
-    pub empty_ttl: u32,
-    /// The mods the Mods page has on load on it too (a content pack such as EchoCombat).
-    pub mods: bool,
-    /// More arguments for the game, space-separated.
-    pub extra_args: String,
+pub struct Secrets {
+    pub config_json: String,
+    pub webhook: String,
 }
 
-impl Default for Server {
-    fn default() -> Self {
-        Server {
-            name: String::new(),
-            port: FIRST_PORT,
-            run: false,
-            regions: String::new(),
-            guilds: String::new(),
-            tick_rate: TICK_RATE,
-            empty_ttl: 0,
-            mods: true,
-            extra_args: String::new(),
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secrets")
+            .field(
+                "config_json",
+                &(!self.config_json.is_empty()).then_some("…"),
+            )
+            .field("webhook", &(!self.webhook.is_empty()).then_some("…"))
+            .finish()
+    }
+}
+
+pub mod secrets {
+    //! Stores sensitive Server Host fields (pasted config JSON and Discord webhook URL) in
+    //! Windows Credential Manager, or an owner-only file on Unix/fallback.
+    use super::Secrets;
+    use anyhow::Result;
+
+    #[cfg(windows)]
+    const SERVICE: &str = "EchoVR Launcher";
+    #[cfg(windows)]
+    const ACCOUNT: &str = "server-host-v2";
+
+    fn file() -> std::path::PathBuf {
+        super::dir().join("secrets.json")
+    }
+
+    #[cfg(windows)]
+    fn entry() -> Option<keyring::Entry> {
+        if cfg!(test) {
+            return None;
         }
-    }
-}
-
-impl Server {
-    /// The game's HTTP API port.
-    pub fn http_port(&self) -> u16 {
-        self.port.saturating_add(HTTP_PORT_OFFSET)
+        keyring::Entry::new(SERVICE, ACCOUNT).ok()
     }
 
-    pub fn dir(&self) -> PathBuf {
-        server_dir(&self.name)
-    }
-}
-
-/// Where the servers sign in and register: EchoVRCE, unless another Nakama is set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Services {
-    pub socket_uri: String,
-    pub serverdb_uri: String,
-    pub http_uri: String,
-    pub http_key: String,
-    pub server_key: String,
-}
-
-impl Default for Services {
-    fn default() -> Self {
-        Services {
-            socket_uri: SOCKET_URI.into(),
-            serverdb_uri: SERVERDB_URI.into(),
-            http_uri: HTTP_URI.into(),
-            http_key: HTTP_KEY.into(),
-            server_key: SERVER_KEY.into(),
+    pub fn load() -> Secrets {
+        #[cfg(windows)]
+        if let Some(json) = entry().and_then(|e| e.get_password().ok()) {
+            return serde_json::from_str(&json).unwrap_or_default();
         }
+        std::fs::read_to_string(file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(s: &Secrets) -> Result<()> {
+        let json = serde_json::to_string(s)?;
+        #[cfg(windows)]
+        if let Some(e) = entry() {
+            if e.set_password(&json).is_ok() {
+                let _ = std::fs::remove_file(file());
+                return Ok(());
+            }
+        }
+        super::write_private(&file(), json.as_bytes())
     }
 }
 
-/// How the servers sign in.
+// ---- Config types ----
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SignIn {
-    /// No account: from nEVR 6.9.0 on each server signs in by the code it shows the first
-    /// time it starts (approved on echovrce.com) and keeps that sign-in in its nEVR root.
-    /// Older versions can't start a server so.
+    /// EchoVRCE Discord OAuth account file (`--account-file`).
     #[default]
-    None,
-    /// An EchoVRCE session linked for the servers (a device link): no password. Each
-    /// server gets a session of its own from it.
-    Device,
-    /// The account's Discord ID and password.
-    Password,
+    Discord,
+    /// Pasted Nakama or EchoRelay `config.json` (or bare `ws://` / `wss://` ServerDB URL).
+    Config,
+    /// Standalone LAN server (`--backend builtin`).
+    Builtin,
 }
 
-/// The server account as last seen (never a secret: those are in `account::secrets`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct Account {
-    pub sign_in: SignIn,
-    pub discord_id: String,
-    /// The account on the game service (a device link).
-    pub user_id: String,
-    pub username: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeChoice {
+    #[default]
+    All,
+    OnlyOne,
+    Exclude,
 }
 
-/// What the servers tell about themselves when something happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CheatChecks {
+    Enforce,
+    #[default]
+    #[serde(other)]
+    Log,
+}
+
+impl CheatChecks {
+    pub fn arg(self) -> &'static str {
+        match self {
+            CheatChecks::Log => "log",
+            CheatChecks::Enforce => "enforce",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Alerts {
-    /// On the desktop.
     pub desktop: bool,
-    /// A Discord webhook (empty: none).
+    /// Stored in [`secrets`], never written in plaintext `config.json`.
+    #[serde(skip)]
     pub webhook: String,
 }
 
@@ -261,225 +253,650 @@ impl Default for Alerts {
     }
 }
 
-/// `servers.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Complete Echo-RS server hosting configuration (`<data>/server-host/config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// The installed version the servers run (its id); empty: the live build the launcher
-    /// has selected, else the first one.
-    pub version: String,
-    pub servers: Vec<Server>,
-    /// What a new server starts with.
-    pub defaults: Server,
-    pub services: Services,
-    /// The game's publisher lock (`_local/config.json`).
-    pub publisher_lock: String,
-    /// The address the servers bind (`network.internal_ip`); empty: nEVR's choice.
-    pub internal_ip: String,
-    /// The address they tell EchoVRCE (`network.external_ip`); empty: the one EchoVRCE
-    /// sees them come from.
-    pub external_ip: String,
-    pub account: Account,
+    pub sign_in: SignIn,
+    /// Pasted `config.json` or bare `ws://` URL (stored in [`secrets`]).
+    #[serde(skip)]
+    pub config_json: String,
+    /// Bind address for standalone LAN mode (`--backend builtin`).
+    pub builtin_bind: String,
+    /// Simultaneous game servers (1–128).
+    pub server_count: u16,
+    /// First UDP port; instance `N` uses `udp_port + N`.
+    pub udp_port: u16,
+    /// Simulation tick rate: strictly `120` or `180` Hz.
+    pub frame_hz: u16,
+    pub mode_choice: ModeChoice,
+    pub only_mode: String,
+    pub excluded_modes: Vec<String>,
+    pub excluded_maps: Vec<String>,
+    /// Region(s) to register under, comma-separated (`default` = public pool).
+    pub region: String,
+    /// Discord guild IDs to host for, comma-separated (empty = all guilds with host role).
+    pub guilds: String,
+    /// Public matchmaking enabled; when false, passes `--allocate-only`.
+    pub public_matchmaking: bool,
+    /// Use playit.gg tunnels (`--public-addr` + `--no-upnp`).
+    pub use_playit: bool,
+    /// Tunnel addresses (`host:port` or `host:first-last`), comma or newline separated.
+    pub playit_tunnels: String,
+    /// Optional explicit public IP override (empty = auto-detect).
+    pub public_ip: String,
+    /// Request automatic UPnP port forwarding when not using playit.gg.
+    pub upnp: bool,
+    /// Answer EchoCombat VeilNet packets (false passes `--no-veilnet`).
+    pub echo_combat: bool,
+    /// Event-driven player updates (`--drive event`).
+    pub faster_player_updates: bool,
+    /// Allow up to 8v8 matches (`--allow-8v8`).
+    pub allow_8v8: bool,
+    /// Enable verbose `echo_rust_server=debug` logging via `ERS_LOG`.
+    pub debug_logging: bool,
+    pub cheat_checks: CheatChecks,
+    pub replays: replays::Replays,
+    /// Automatically check GitHub and drain-update Echo-RS.
+    pub auto_update: bool,
     pub alerts: Alerts,
+    /// Persisted desired run state (used by `--server-host` autostart at login).
+    pub want_running: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            sign_in: SignIn::Discord,
+            config_json: String::new(),
+            builtin_bind: "0.0.0.0:7777".into(),
+            server_count: 4,
+            udp_port: FIRST_PORT,
+            frame_hz: 120,
+            mode_choice: ModeChoice::All,
+            only_mode: "echo_arena".into(),
+            excluded_modes: Vec::new(),
+            excluded_maps: Vec::new(),
+            region: "default".into(),
+            guilds: String::new(),
+            public_matchmaking: true,
+            use_playit: false,
+            playit_tunnels: String::new(),
+            public_ip: String::new(),
+            upnp: true,
+            echo_combat: true,
+            faster_player_updates: true,
+            allow_8v8: false,
+            debug_logging: false,
+            cheat_checks: CheatChecks::Log,
+            replays: replays::Replays::default(),
+            auto_update: true,
+            alerts: Alerts::default(),
+            want_running: false,
+        }
+    }
+}
+
+/// Pure: enforces the two allowed frame rates (`120` Hz or `180` Hz).
+pub fn normalize_frame_hz(hz: u16) -> u16 {
+    if hz == 180 {
+        180
+    } else {
+        120
+    }
+}
+
+/// Parsed backend connection state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendState {
+    Empty,
+    Bad(String),
+    Ok(String),
 }
 
 impl Config {
     pub fn load() -> Config {
-        Self::load_from(&config_path())
+        let mut cfg = Self::load_from(&config_path());
+        let sec = secrets::load();
+        cfg.config_json = sec.config_json;
+        cfg.alerts.webhook = sec.webhook;
+        cfg
     }
 
     pub fn load_from(path: &Path) -> Config {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .map(Config::filled)
-            .unwrap_or_else(|| Config::default().filled())
+            .and_then(|t| serde_json::from_str::<Config>(&t).ok())
+            .map(Config::normalized)
+            .unwrap_or_default()
     }
 
-    /// Empty values back to their defaults (and 0.12.3-beta.1's login address, which turns
-    /// a linked account away, to the one that signs it in).
-    fn filled(mut self) -> Config {
-        if self.services.socket_uri.trim() == "wss://g.echovrce.com:443/nevr" {
-            self.services.socket_uri = SOCKET_URI.into();
+    pub fn normalized(mut self) -> Config {
+        self.frame_hz = normalize_frame_hz(self.frame_hz);
+        self.server_count = self.server_count.clamp(1, MAX_SERVERS);
+        if self.udp_port < 1024 {
+            self.udp_port = FIRST_PORT;
         }
-        let d = Services::default();
-        let s = &mut self.services;
-        for (v, dv) in [
-            (&mut s.socket_uri, d.socket_uri),
-            (&mut s.http_uri, d.http_uri),
-            (&mut s.http_key, d.http_key),
-        ] {
-            if v.trim().is_empty() {
-                *v = dv;
-            }
+        if self.builtin_bind.trim().is_empty() {
+            self.builtin_bind = "0.0.0.0:7777".into();
         }
-        if self.publisher_lock.trim().is_empty() {
-            self.publisher_lock = "echovrce".into();
+        if self.only_mode.is_empty() {
+            self.only_mode = "echo_arena".into();
         }
         self
     }
 
     pub fn save(&self) -> Result<()> {
-        self.save_to(&config_path())
+        let clean = self.clone().normalized();
+        clean.save_to(&config_path())?;
+        secrets::save(&Secrets {
+            config_json: clean.config_json,
+            webhook: clean.alerts.webhook,
+        })
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        let clean = self.clone().normalized();
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
         }
         let part = path.with_extension("json.part");
-        std::fs::write(&part, serde_json::to_string_pretty(self)?)
+        std::fs::write(&part, serde_json::to_string_pretty(&clean)?)
             .with_context(|| format!("write {}", part.display()))?;
         std::fs::rename(&part, path).with_context(|| format!("replace {}", path.display()))
     }
 
-    pub fn server(&self, name: &str) -> Option<&Server> {
-        self.servers.iter().find(|s| s.name == name)
+    /// Parsed playit.gg tunnel addresses (`None` when playit.gg is off).
+    pub fn tunnels(&self) -> Option<std::result::Result<Vec<String>, String>> {
+        self.use_playit.then(|| parse_tunnels(&self.playit_tunnels))
     }
 
-    pub fn server_mut(&mut self, name: &str) -> Option<&mut Server> {
-        self.servers.iter_mut().find(|s| s.name == name)
-    }
-
-    /// The next free name (`echo-N`).
-    pub fn free_name(&self) -> String {
-        (1..)
-            .map(|n| format!("echo-{n}"))
-            .find(|n| self.server(n).is_none())
-            .unwrap_or_default()
-    }
-
-    /// The next free port from `from` (also leaving the others' HTTP ports alone).
-    pub fn free_port(&self, from: u16) -> u16 {
-        let taken = |p: u16| {
-            self.servers
-                .iter()
-                .any(|s| s.port == p || s.http_port() == p || s.port == p + HTTP_PORT_OFFSET)
-        };
-        (from.max(1024)..=65535 - HTTP_PORT_OFFSET)
-            .find(|&p| !taken(p))
-            .unwrap_or(from)
-    }
-
-    /// Adds `n` servers with the defaults on free ports; their names.
-    pub fn add(&mut self, n: usize) -> Result<Vec<String>> {
-        if self.servers.len() + n > MAX_SERVERS {
-            bail!("At most {MAX_SERVERS} servers.");
+    /// Effective number of simultaneous game servers (capped by playit.gg tunnel count).
+    pub fn effective_server_count(&self) -> u16 {
+        let wanted = self.server_count.clamp(1, MAX_SERVERS);
+        match self.tunnels() {
+            Some(Ok(t)) if !t.is_empty() => wanted.min(t.len() as u16),
+            _ => wanted,
         }
-        let mut names = Vec::new();
-        for _ in 0..n {
-            let from = self
-                .servers
-                .iter()
-                .map(|s| s.port + 1)
-                .max()
-                .unwrap_or(self.defaults.port.max(1024));
-            let s = Server {
-                name: self.free_name(),
-                port: self.free_port(from),
-                run: false,
-                ..self.defaults.clone()
+    }
+
+    pub fn udp_last(&self) -> u32 {
+        u32::from(self.udp_port) + u32::from(self.effective_server_count()) - 1
+    }
+
+    pub fn udp_ports(&self) -> Vec<u16> {
+        let count = self.effective_server_count();
+        (0..count)
+            .filter_map(|i| self.udp_port.checked_add(i))
+            .collect()
+    }
+
+    /// Checks whether the selected connection mode is ready.
+    pub fn parse_backend(&self, has_account: bool) -> BackendState {
+        match self.sign_in {
+            SignIn::Discord => {
+                if has_account {
+                    BackendState::Ok(UPSTREAM_ECHOVRCE.into())
+                } else {
+                    BackendState::Empty
+                }
+            }
+            SignIn::Builtin => {
+                let bind = self.builtin_bind.trim();
+                if bind.parse::<std::net::SocketAddr>().is_ok() {
+                    BackendState::Ok(bind.to_string())
+                } else {
+                    BackendState::Bad(format!(
+                        "Standalone bind address {bind:?} must be IP:port (for example 0.0.0.0:7777)."
+                    ))
+                }
+            }
+            SignIn::Config => {
+                let t = self.config_json.trim();
+                if t.is_empty() {
+                    return BackendState::Empty;
+                }
+                if t.starts_with("ws://") || t.starts_with("wss://") {
+                    return BackendState::Ok(t.to_string());
+                }
+                match serde_json::from_str::<Value>(t) {
+                    Err(e) => BackendState::Bad(format!("Not valid JSON: {e}")),
+                    Ok(v) => match v
+                        .get("serverdb_host")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                    {
+                        Some(s) if !s.is_empty() => BackendState::Ok(s.to_string()),
+                        _ => BackendState::Bad("The config has no \"serverdb_host\".".into()),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Extracts optional `loginservice_host` from a pasted config.json.
+    pub fn login_url(&self) -> Option<String> {
+        if self.sign_in != SignIn::Config {
+            return None;
+        }
+        let v: Value = serde_json::from_str(self.config_json.trim()).ok()?;
+        let s = v.get("loginservice_host")?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    /// Blocking configuration issues shown before Start.
+    pub fn problems(&self, has_binary: bool, has_account: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if !has_binary {
+            out.push("Echo-RS server binary isn't downloaded yet.".into());
+        }
+        match self.parse_backend(has_account) {
+            BackendState::Empty if self.sign_in == SignIn::Discord => {
+                out.push(
+                    "Sign in to EchoVRCE with Discord, or choose another connection mode.".into(),
+                );
+            }
+            BackendState::Empty => out.push("Paste your backend config.json.".into()),
+            BackendState::Bad(e) => out.push(e),
+            BackendState::Ok(_) => {}
+        }
+        match self.tunnels() {
+            Some(Ok(t)) if t.is_empty() => {
+                out.push("Paste your playit.gg tunnel address, or turn playit.gg off.".into());
+            }
+            Some(Err(e)) => out.push(format!("playit.gg: {e}")),
+            _ => {}
+        }
+        if self.udp_port < 1024 {
+            out.push("First UDP port must be 1024 or higher.".into());
+        } else if self.udp_last() > 65535 {
+            out.push("The UDP ports run past 65535.".into());
+        }
+        if self.mode_choice == ModeChoice::Exclude && self.excluded_modes.len() >= MODES.len() {
+            out.push("Every game mode is excluded.".into());
+        }
+        out
+    }
+
+    /// Builds the CLI arguments for `echo-rust-server`.
+    /// Never passes `--balance` or `ERS_REPLAY_KEY`.
+    pub fn args(
+        &self,
+        hub_port: u16,
+        linked_replay: Option<&replays::Linked>,
+    ) -> Result<Vec<String>> {
+        let count = self.effective_server_count();
+        let hz = normalize_frame_hz(self.frame_hz);
+        let mut a = Vec::new();
+
+        match self.sign_in {
+            SignIn::Discord => {
+                a.extend([
+                    "--backend".into(),
+                    "echorelay".into(),
+                    "--upstream".into(),
+                    UPSTREAM_ECHOVRCE.into(),
+                    "--account-file".into(),
+                    account_path().display().to_string(),
+                    "--bind".into(),
+                    format!("127.0.0.1:{hub_port}"),
+                ]);
+            }
+            SignIn::Config => {
+                let upstream = match self.parse_backend(false) {
+                    BackendState::Ok(u) => u,
+                    BackendState::Empty => bail!("No backend config pasted."),
+                    BackendState::Bad(e) => bail!("{e}"),
+                };
+                a.extend([
+                    "--backend".into(),
+                    "echorelay".into(),
+                    "--upstream".into(),
+                    upstream,
+                    "--bind".into(),
+                    format!("127.0.0.1:{hub_port}"),
+                ]);
+                if let Some(login) = self.login_url() {
+                    a.extend(["--login-url".into(), login]);
+                }
+            }
+            SignIn::Builtin => {
+                let bind = match self.parse_backend(false) {
+                    BackendState::Ok(b) => b,
+                    BackendState::Bad(e) => bail!("{e}"),
+                    BackendState::Empty => "0.0.0.0:7777".into(),
+                };
+                a.extend([
+                    "--backend".into(),
+                    "builtin".into(),
+                    "--bind".into(),
+                    bind,
+                    "--data-dir".into(),
+                    data_dir().display().to_string(),
+                ]);
+            }
+        }
+
+        a.extend([
+            "--udp-port".into(),
+            self.udp_port.to_string(),
+            "--max-instances".into(),
+            count.to_string(),
+            "--min-idle".into(),
+            count.to_string(),
+            "--frame-hz".into(),
+            hz.to_string(),
+        ]);
+
+        if self.sign_in != SignIn::Builtin {
+            let region = if self.region.trim().is_empty() {
+                "default"
+            } else {
+                self.region.trim()
             };
-            names.push(s.name.clone());
-            self.servers.push(s);
+            a.extend(["--region".into(), region.into()]);
+
+            let guilds = guild_ids(&self.guilds);
+            if !guilds.is_empty() {
+                a.extend(["--guilds".into(), guilds.join(",")]);
+            }
+            if !self.public_matchmaking {
+                a.push("--allocate-only".into());
+            }
         }
-        Ok(names)
-    }
 
-    /// Whether the servers sign in by the codes they show: no account is set, and the
-    /// version they run does that (nEVR 6.9.0 on).
-    pub fn by_code(&self, state: &LauncherState) -> bool {
-        self.account.sign_in == SignIn::None && self.version_in(state).is_some_and(signs_in_by_code)
-    }
-
-    /// The installed version the servers run: the one set, else the selected live build,
-    /// else the first live build.
-    pub fn version_in<'a>(&self, state: &'a LauncherState) -> Option<&'a InstalledVersion> {
-        let live = |v: &&InstalledVersion| v.publisher_lock.is_none() && v.present();
-        if !self.version.is_empty() {
-            return state.version(&self.version).filter(live);
+        match self.tunnels() {
+            Some(Ok(t)) if !t.is_empty() => {
+                a.extend(["--public-addr".into(), t.join(","), "--no-upnp".into()]);
+            }
+            _ => {
+                if !self.public_ip.trim().is_empty() {
+                    a.extend(["--public-ip".into(), self.public_ip.trim().into()]);
+                }
+                if !self.upnp {
+                    a.push("--no-upnp".into());
+                }
+            }
         }
-        state
-            .selected
-            .as_deref()
-            .and_then(|id| state.version(id))
-            .filter(live)
-            .or_else(|| state.versions.iter().find(live))
-    }
 
-    /// Whether the servers are set to a build that is gone while another live build is
-    /// installed: the servers' version setting is the fix, not another install.
-    pub fn set_version_gone(&self, state: &LauncherState) -> bool {
-        let live = |v: &InstalledVersion| v.publisher_lock.is_none() && v.present();
-        !self.version.is_empty()
-            && self.version_in(state).is_none()
-            && state.versions.iter().any(live)
+        match self.mode_choice {
+            ModeChoice::All => {}
+            ModeChoice::OnlyOne => a.extend(["--only-modes".into(), self.only_mode.clone()]),
+            ModeChoice::Exclude if !self.excluded_modes.is_empty() => {
+                a.extend(["--exclude-modes".into(), self.excluded_modes.join(",")]);
+            }
+            ModeChoice::Exclude => {}
+        }
+
+        if !self.excluded_maps.is_empty() {
+            a.extend(["--exclude-maps".into(), self.excluded_maps.join(",")]);
+        }
+        if !self.echo_combat {
+            a.push("--no-veilnet".into());
+        }
+        a.extend(["--cheat-checks".into(), self.cheat_checks.arg().into()]);
+        if self.faster_player_updates {
+            a.extend(["--drive".into(), "event".into()]);
+        }
+        if self.allow_8v8 {
+            a.push("--allow-8v8".into());
+        }
+
+        a.extend([
+            "--status-file".into(),
+            live_status_path().display().to_string(),
+        ]);
+        a.extend(replays::args(&self.replays, linked_replay));
+        Ok(a)
     }
 }
 
-/// Pure: whether `name` can be a server's name.
-pub fn valid_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    (1..=31).contains(&b.len())
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+// ---- Account & Guild helpers ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountOnFile {
+    pub username: String,
+    pub discord_id: String,
 }
 
-/// Pure: a comma-separated list, trimmed, without empty entries.
-pub fn list(text: &str) -> Vec<String> {
-    text.split(',')
+/// Reads the EchoVRCE account file that `echo-rust-server --account-file` uses.
+pub fn account_on_file() -> Option<AccountOnFile> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(account_path()).ok()?).ok()?;
+    v.get("refresh_token")?.as_str().filter(|t| !t.is_empty())?;
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(AccountOnFile {
+        username: s("username"),
+        discord_id: s("discord_id"),
+    })
+}
+
+/// Writes an EchoVRCE device-auth token pair into `echovrce-account.json` in the exact
+/// format `echo-rust-server --account-file` expects (refresh token only, never session JWT).
+pub fn save_account_from_tokens(tokens: &Tokens) -> Result<AccountOnFile> {
+    let Some(refresh) = tokens.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
+        bail!("EchoVRCE's sign-in has no refresh token: the server couldn't keep it renewed.");
+    };
+    let claims = echovrce::jwt_claims(&tokens.token);
+    let mut username = claims
+        .get("usn")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut discord_id = claims
+        .pointer("/vrs/did")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if username.is_empty() || discord_id.is_empty() {
+        if let Ok(acc) = echovrce::account(&tokens.token) {
+            if username.is_empty() {
+                username = acc.username;
+            }
+            if discord_id.is_empty() {
+                discord_id = acc.discord_id;
+            }
+        }
+    }
+    let body = json!({
+        "refresh_token": refresh,
+        "discord_id": discord_id,
+        "username": username,
+    });
+    write_private(&account_path(), body.to_string().as_bytes())?;
+    Ok(AccountOnFile {
+        username,
+        discord_id,
+    })
+}
+
+/// Mints a dedicated device session from the launcher's own EchoVRCE sign-in and saves it
+/// for `echo-rust-server` (so rotating the server's refresh token never signs out the launcher).
+pub fn link_from_launcher_account() -> Result<AccountOnFile> {
+    let Some(mine) = echovrce::store::load() else {
+        bail!("Sign in on the EchoVRCE page first.");
+    };
+    let mine = echovrce::ensure(&mine)?.unwrap_or(mine);
+    let linked = echovrce::link_device(&mine.token)?;
+    save_account_from_tokens(&linked)
+}
+
+/// Removes the stored Echo-RS EchoVRCE account file and cached guild list.
+pub fn sign_out_account() {
+    let _ = std::fs::remove_file(account_path());
+    let _ = std::fs::remove_file(guilds_path());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guild {
+    pub id: String,
+    pub name: String,
+    pub host: bool,
+}
+
+pub fn guilds_on_file() -> Option<Vec<Guild>> {
+    serde_json::from_str(&std::fs::read_to_string(guilds_path()).ok()?).ok()
+}
+
+/// Runs `echo-rust-server --account-file <path> --list-guilds` to refresh the guild list.
+/// Refuses to run while `echo-rust-server` is running to prevent refresh-token rotation races.
+pub fn refresh_guilds() -> Result<Vec<Guild>> {
+    if supervisor::is_server_running() {
+        bail!(
+            "Stop the server before refreshing guilds (running servers refresh guilds on start)."
+        );
+    }
+    let exe = server_binary().context("Download Echo-RS first before listing guilds.")?;
+    if account_on_file().is_none() {
+        bail!("Sign in to EchoVRCE first.");
+    }
+    let out = crate::core::process::command(&exe)
+        .args([
+            "--account-file",
+            &account_path().display().to_string(),
+            "--list-guilds",
+        ])
+        .current_dir(dir())
+        .env("NO_COLOR", "1")
+        .env("ERS_LOG", "warn")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("couldn't run echo-rust-server to list guilds")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !stdout.lines().any(|l| l.starts_with("GUILDS ")) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let text = format!("{stdout}{stderr}");
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no details")
+            .trim();
+        bail!(
+            "Couldn't list your guilds: {}",
+            last.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(guilds_on_file().unwrap_or_default())
+}
+
+// ---- Pure parsers & redaction ----
+
+/// Pure: parses comma/space/newline separated numeric Discord guild IDs, deduplicated.
+pub fn guild_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in text.split([',', ' ', '\n', '\r', '\t']).map(str::trim) {
+        if !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == g) {
+            out.push(g.to_string());
+        }
+    }
+    out
+}
+
+/// Pure: parses playit.gg tunnel addresses (`host:port` or `host:first-last`), up to 128 ports.
+pub fn parse_tunnels(text: &str) -> std::result::Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for g in text
+        .split([',', ' ', '\n', '\r', '\t', ';'])
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// Pure: what is wrong with `s` among `all` (the other servers): `None` when it is fine.
-pub fn check_server(s: &Server, all: &[Server]) -> Option<String> {
-    if !valid_name(&s.name) {
-        return Some(format!(
-            "{:?} can't be a server's name: lowercase letters, digits and - (up to 31).",
-            s.name
-        ));
-    }
-    if s.port < 1024 || s.port > 65535 - HTTP_PORT_OFFSET {
-        return Some(format!(
-            "Port {} can't be used: 1024 to {}.",
-            s.port,
-            65535 - HTTP_PORT_OFFSET
-        ));
-    }
-    for o in all.iter().filter(|o| o.name != s.name) {
-        if [o.port, o.http_port()].contains(&s.port)
-            || [o.port, o.http_port()].contains(&s.http_port())
-        {
-            return Some(format!(
-                "Port {} is {}'s already (each server also takes its port + {HTTP_PORT_OFFSET}).",
-                s.port, o.name
+        .filter(|g| !g.is_empty())
+    {
+        let g = g.trim_start_matches("udp://");
+        let Some((host, ports)) = g.rsplit_once(':') else {
+            return Err(format!(
+                "\"{g}\" needs a port: copy the whole address, like name.gl.at.ply.gg:41234"
+            ));
+        };
+        if host.is_empty() || host.contains(['/', '&', '?', '#', '=']) {
+            return Err(format!("\"{g}\" isn't an address"));
+        }
+        let port = |p: &str| p.trim().parse::<u16>().ok().filter(|&p| p > 0);
+        let (a, b) = match ports.split_once('-') {
+            Some((a, b)) => (port(a), port(b)),
+            None => (port(ports), port(ports)),
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(format!("\"{ports}\" in \"{g}\" isn't a port"));
+        };
+        if b < a || b - a >= MAX_SERVERS {
+            return Err(format!(
+                "the port range in \"{g}\" must go upwards and hold at most {MAX_SERVERS} ports"
             ));
         }
+        out.extend((a..=b).map(|p| format!("{host}:{p}")));
     }
-    if !(10..=1000).contains(&s.tick_rate) {
-        return Some(format!(
-            "A tick rate of {} can't be used: 10 to 1000.",
-            s.tick_rate
-        ));
+    Ok(out)
+}
+
+/// Pure: redacts sensitive query parameters (`password`, `api_key`, `token`, `key`, `auth`)
+/// in a single token/URL.
+pub fn redact(url: &str) -> String {
+    let Some((base, q)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let parts: Vec<String> = q
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _))
+                if ["password", "api_key", "token", "key", "auth"]
+                    .contains(&k.to_ascii_lowercase().as_str()) =>
+            {
+                format!("{k}=•••")
+            }
+            _ => kv.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", parts.join("&"))
+}
+
+/// Pure: redacts sensitive query values across an entire log line.
+pub fn redact_line(line: &str) -> String {
+    line.split(' ').map(redact).collect::<Vec<_>>().join(" ")
+}
+
+// ---- High-level controls for UI & uninstall ----
+
+/// Persists `want_running = true`, starts the background supervisor if needed, and sends Start.
+pub fn start_server(cfg: &mut Config) -> Result<()> {
+    cfg.want_running = true;
+    cfg.save()?;
+    supervisor::ensure_running()?;
+    status::send(&status::Command::Start)
+}
+
+/// Persists `want_running = false` and asks the supervisor to stop Echo-RS.
+pub fn stop_server(cfg: &mut Config) -> Result<()> {
+    cfg.want_running = false;
+    cfg.save()?;
+    if supervisor::alive() {
+        status::send(&status::Command::Stop)?;
     }
-    if s.empty_ttl > 86400 {
-        return Some("An empty server stays at most 86400 seconds (a day).".into());
+    Ok(())
+}
+
+/// Persists `want_running = false` and asks the supervisor to drain active matches then stop.
+pub fn drain_server(cfg: &mut Config) -> Result<()> {
+    cfg.want_running = false;
+    cfg.save()?;
+    if supervisor::alive() {
+        status::send(&status::Command::Drain)?;
     }
-    for r in list(&s.regions) {
-        if r.chars().any(char::is_whitespace) {
-            return Some(format!("{r:?} can't be a region."));
-        }
+    Ok(())
+}
+
+/// Stops the background supervisor completely (used during launcher uninstall).
+pub fn stop_background() -> Result<()> {
+    let mut cfg = Config::load();
+    cfg.want_running = false;
+    let _ = cfg.save();
+    if supervisor::alive() {
+        status::send(&status::Command::Quit)?;
     }
-    for g in list(&s.guilds) {
-        if !g.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Some(format!("{g:?} can't be a guild id."));
-        }
-    }
-    None
+    Ok(())
 }
 
 #[cfg(test)]
@@ -487,93 +904,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_and_lists() {
-        assert!(valid_name("echo-1"));
-        assert!(valid_name("1st"));
-        assert!(!valid_name("-a"));
-        assert!(!valid_name("Echo"));
-        assert!(!valid_name(""));
-        assert!(!valid_name(&"a".repeat(32)));
-        assert_eq!(list(" euw, ,uwu "), vec!["euw", "uwu"]);
+    fn cheat_checks_are_strictly_log_or_enforce() {
+        assert_eq!(
+            serde_json::from_str::<CheatChecks>("\"off\"").unwrap(),
+            CheatChecks::Log
+        );
+        assert_eq!(
+            serde_json::from_str::<CheatChecks>("\"log\"").unwrap(),
+            CheatChecks::Log
+        );
+        assert_eq!(
+            serde_json::from_str::<CheatChecks>("\"enforce\"").unwrap(),
+            CheatChecks::Enforce
+        );
+        let cfg: Config = serde_json::from_str(r#"{"cheat_checks":"off"}"#).unwrap();
+        assert_eq!(cfg.cheat_checks, CheatChecks::Log);
+        assert_eq!(cfg.cheat_checks.arg(), "log");
     }
 
     #[test]
-    fn tells_a_gone_build_from_no_game() {
-        let dir = tempfile::tempdir().unwrap();
-        let game = |id: &str, lock: Option<&str>| {
-            let root = dir.path().join(id);
-            let exe = crate::core::paths::bin_path(&root.to_string_lossy()).join("echovr.exe");
-            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            std::fs::write(&exe, b"").unwrap();
-            InstalledVersion {
-                id: id.into(),
-                root: root.to_string_lossy().into_owned(),
-                publisher_lock: lock.map(Into::into),
-                ..Default::default()
-            }
+    fn frame_hz_is_strictly_120_or_180() {
+        assert_eq!(normalize_frame_hz(120), 120);
+        assert_eq!(normalize_frame_hz(180), 180);
+        assert_eq!(normalize_frame_hz(90), 120);
+        assert_eq!(normalize_frame_hz(240), 120);
+        assert_eq!(normalize_frame_hz(0), 120);
+
+        let cfg = Config {
+            frame_hz: 144,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(cfg.frame_hz, 120);
+    }
+
+    #[test]
+    fn guilds_playit_and_args_generation() {
+        assert_eq!(guild_ids("111, 222,111 x\n333"), vec!["111", "222", "333"]);
+        assert_eq!(
+            parse_tunnels("a.gl.at.ply.gg:41234,\n 1.2.3.4:5000-5001").unwrap(),
+            ["a.gl.at.ply.gg:41234", "1.2.3.4:5000", "1.2.3.4:5001"]
+        );
+        assert!(parse_tunnels("a.gl.at.ply.gg").is_err());
+        assert!(parse_tunnels("a:x").is_err());
+
+        let cfg = Config {
+            sign_in: SignIn::Config,
+            config_json: r#"{"serverdb_host":"ws://h/serverdb?password=pw","loginservice_host":"ws://h/login"}"#.into(),
+            server_count: 4,
+            frame_hz: 180,
+            guilds: "111,222".into(),
+            public_matchmaking: false,
+            use_playit: true,
+            playit_tunnels: "a:1, b:2".into(),
+            echo_combat: false,
+            allow_8v8: true,
+            cheat_checks: CheatChecks::Enforce,
+            ..Default::default()
         };
-        let mut c = Config::default();
-        let mut state = LauncherState::default();
-        // Nothing installed, or only an event build: an install is the fix.
-        assert!(!c.set_version_gone(&state));
-        state.versions.push(game("event", Some("event")));
-        c.version = "gone".into();
-        assert!(!c.set_version_gone(&state));
-        // A live build is here, but the servers are set to one that was removed.
-        state.versions.push(game("live", None));
-        assert!(c.set_version_gone(&state));
-        c.version = "live".into();
-        assert!(!c.set_version_gone(&state));
-        c.version.clear();
-        assert!(!c.set_version_gone(&state));
+        let args = cfg.args(9999, None).unwrap();
+        let at = |k: &str| {
+            args.iter()
+                .position(|a| a == k)
+                .map(|i| args[i + 1].clone())
+        };
+        assert_eq!(at("--backend").as_deref(), Some("echorelay"));
+        assert_eq!(at("--public-addr").as_deref(), Some("a:1,b:2"));
+        assert_eq!(at("--max-instances").as_deref(), Some("2"));
+        assert_eq!(at("--min-idle").as_deref(), Some("2"));
+        assert_eq!(at("--frame-hz").as_deref(), Some("180"));
+        assert_eq!(at("--guilds").as_deref(), Some("111,222"));
+        assert_eq!(at("--cheat-checks").as_deref(), Some("enforce"));
+        assert_eq!(at("--login-url").as_deref(), Some("ws://h/login"));
+        assert!(args.contains(&"--allocate-only".to_string()));
+        assert!(args.contains(&"--no-upnp".to_string()));
+        assert!(args.contains(&"--no-veilnet".to_string()));
+        assert!(args.contains(&"--allow-8v8".to_string()));
+        assert!(args.contains(&"--drive".to_string()));
+        assert!(!args.contains(&"--balance".to_string()));
     }
 
     #[test]
-    fn adds_servers_on_free_ports() {
-        let mut c = Config::default().filled();
-        assert_eq!(c.add(2).unwrap(), vec!["echo-1", "echo-2"]);
-        assert_eq!(c.servers[0].port, 6792);
-        assert_eq!(c.servers[1].port, 6793);
-        c.servers.remove(0);
-        assert_eq!(c.add(1).unwrap(), vec!["echo-1"]);
-        assert_eq!(c.servers[1].port, 6794);
-        assert!(c.add(MAX_SERVERS).is_err());
-    }
+    fn standalone_builtin_args_and_redaction() {
+        let cfg = Config {
+            sign_in: SignIn::Builtin,
+            builtin_bind: "0.0.0.0:7777".into(),
+            server_count: 2,
+            ..Default::default()
+        };
+        let args = cfg.args(0, None).unwrap();
+        let at = |k: &str| {
+            args.iter()
+                .position(|a| a == k)
+                .map(|i| args[i + 1].clone())
+        };
+        assert_eq!(at("--backend").as_deref(), Some("builtin"));
+        assert_eq!(at("--bind").as_deref(), Some("0.0.0.0:7777"));
+        assert!(at("--data-dir").is_some());
+        assert!(!args.contains(&"--upstream".to_string()));
 
-    #[test]
-    fn checks_a_server() {
-        let mut c = Config::default();
-        c.add(2).unwrap();
-        let mut s = c.servers[1].clone();
-        assert_eq!(check_server(&s, &c.servers), None);
-        s.port = 6792;
-        assert!(check_server(&s, &c.servers).unwrap().contains("echo-1"));
-        s.port = 7792; // echo-1's HTTP port
-        assert!(check_server(&s, &c.servers).is_some());
-        s.port = 6800;
-        s.tick_rate = 5;
-        assert!(check_server(&s, &c.servers).is_some());
-        s.tick_rate = 120;
-        s.guilds = "123, a b".into();
-        assert!(check_server(&s, &c.servers).is_some());
-    }
-
-    #[test]
-    fn keeps_echovrce_unless_told() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("servers.json");
-        std::fs::write(&p, r#"{"services": {"socket_uri": "  "}}"#).unwrap();
-        let old = dir.path().join("old.json");
-        std::fs::write(
-            &old,
-            r#"{"services": {"socket_uri": "wss://g.echovrce.com:443/nevr"}}"#,
-        )
-        .unwrap();
-        assert_eq!(Config::load_from(&old).services.socket_uri, SOCKET_URI);
-        let c = Config::load_from(&p);
-        assert_eq!(c.services.socket_uri, SOCKET_URI);
-        assert_eq!(c.publisher_lock, "echovrce");
-        c.save_to(&p).unwrap();
-        assert_eq!(Config::load_from(&p), c);
+        assert_eq!(
+            redact("ws://h/serverdb?api_key=abc&password=xyz&foo=1"),
+            "ws://h/serverdb?api_key=•••&password=•••&foo=1"
+        );
     }
 }

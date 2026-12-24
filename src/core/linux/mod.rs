@@ -403,9 +403,9 @@ fn is_our_shortcut(ids: &[String], appid: u32) -> bool {
         .any(|v| v == game || v == u64::from(appid))
 }
 
-/// A silent microphone for one game run, on a PC without any: Echo VR (with nEVR)
-/// crashes at its start when no capture device is there. A null sink and a source made
-/// of its monitor (PipeWire's pulse server, or PulseAudio), unloaded when dropped.
+/// A silent microphone for one game run, on a PC without any: Echo VR crashes at its start
+/// when no capture device is there. A null sink and a source made of its monitor
+/// (PipeWire's pulse server, or PulseAudio), unloaded when dropped.
 struct Microphone(Vec<String>);
 
 impl Microphone {
@@ -496,9 +496,7 @@ pub fn play_from_steam(ask: &crate::core::launcher::headless::Ask) -> i32 {
     let args = if v.publisher_lock.is_some() {
         Vec::new()
     } else {
-        let mut a = launch::game_args(&profile, lobby.as_ref().map(|(l, _)| l.as_str()));
-        a.extend(launch::nevr_args(&v.bin_dir()));
-        a
+        launch::game_args(&profile, lobby.as_ref().map(|(l, _)| l.as_str()))
     };
     let event = v.publisher_lock.is_some();
     // An event build: in VR always (it can't sign in on the monitor).
@@ -508,7 +506,7 @@ pub fn play_from_steam(ask: &crate::core::launcher::headless::Ask) -> i32 {
     }
     // The folder as this start needs it (the launcher's window keeps it so; started from
     // Steam alone, this may be the first time): an event build's classic lobbies, the live
-    // build's EchoRelay server or its mods and server (nEVR), EchoXR.
+    // build's EchoRelay server or EchoLoader 2 mods and server, EchoXR.
     let hands = !event && profile.hands(state.echoxr_hands);
     if let Err(e) = echoxr::catch_up_echoxr(&std::sync::atomic::AtomicBool::new(false)) {
         tracing::warn!("--play: EchoXR {}: {e:#}", crate::core::echoxr::version());
@@ -520,8 +518,8 @@ pub fn play_from_steam(ask: &crate::core::launcher::headless::Ask) -> i32 {
     if let Err(f) = crate::core::launcher::ready::prepare_start(&this_start, &v) {
         use crate::core::launcher::ready::Part;
         match f.step {
-            // Without these the game can't reach its server (or, nEVR's runtime, start).
-            Part::ClassicLobby | Part::EchoRelay | Part::Runtime => {
+            // Without these the game can't reach its server.
+            Part::ClassicLobby | Part::EchoRelay => {
                 tracing::error!("--play: {}: {f}", v.id);
                 return 2;
             }
@@ -531,8 +529,6 @@ pub fn play_from_steam(ask: &crate::core::launcher::headless::Ask) -> i32 {
             }
         }
     }
-    // The game's EchoVRCE sign-in, renewed when due (the window does that while it's open).
-    crate::core::launcher::game_sign_in::renew_stored(&state.versions);
     let playing = Playing {
         pid: std::process::id(),
         version: v.id.clone(),
@@ -540,19 +536,8 @@ pub fn play_from_steam(ask: &crate::core::launcher::headless::Ask) -> i32 {
     };
     set_playing(Some(&playing));
     let flat = profile.runtime == crate::core::launcher::store::Runtime::Flat;
-    // Flat with nEVR: -windowed (no headset, in a window) instead of -noovr, so the game
-    // signs in as your account rather than as a demo player. Spectating stays -noovr
-    // -spectatorstream.
-    let oculus = flat && !profile.spectator && crate::core::launcher::mods::nevr_in(&v.bin_dir());
-    let mut args = args;
     let start = if !flat {
         echoxr::Start::Vr(echoxr::Xr::of(profile.runtime))
-    } else if oculus {
-        args.retain(|a| !a.eq_ignore_ascii_case("-noovr"));
-        if !args.iter().any(|a| a.eq_ignore_ascii_case("-windowed")) {
-            args.insert(0, "-windowed".into());
-        }
-        echoxr::Start::FlatOculus
     } else {
         echoxr::Start::Flat
     };

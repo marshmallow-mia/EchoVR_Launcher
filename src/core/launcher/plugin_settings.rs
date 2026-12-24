@@ -1691,15 +1691,13 @@ mod tests {
         assert_eq!(sidecar_name("EchoXRHands.dll"), "EchoXRHands.plugin.json");
     }
 
-    /// A version on disk with nEVR, NvrAssetPatches and EchoXR Hands (its real settings
-    /// file).
+    /// A version on disk with NvrAssetPatches and EchoXR Hands (its real settings file).
     fn version(dir: &Path) -> InstalledVersion {
         use crate::core::paths;
         let root = dir.join("pc");
         let bin = root.join(paths::ARENA_DIR).join("bin/win10");
         std::fs::create_dir_all(mods::plugins_in(&bin)).unwrap();
         std::fs::write(bin.join("echovr.exe"), "MZ").unwrap();
-        std::fs::write(bin.join(mods::SLOT), "MZ [NEVR.BOOT] \x004.0.0+1.abcdef0\0").unwrap();
         std::fs::write(bin.join("plugins/NvrAssetPatches.dll"), "MZ").unwrap();
         std::fs::write(bin.join("plugins/EchoXRHands.dll"), "MZ").unwrap();
         std::fs::write(

@@ -1,9 +1,9 @@
 //! `EchoVR_Launcher --play [--runtime <choice>]`: starts Echo VR without the window, the
-//! way PLAY would (the folder made ready, the game's sign-in renewed, the route the launch
-//! profile picks), and waits for it to end. What starts Echo VR from elsewhere runs this:
-//! Steam's library (on Linux also the Flatpak Steam's hand-off), WiVRn's list, desktop
-//! shortcuts, SteamVR's library. `--runtime` picks the route for this start only (WiVRn's
-//! list uses `wivrn`). On Linux it goes through Proton (`core::linux::play_from_steam`).
+//! way PLAY would (the folder made ready, the route the launch profile picks), and waits
+//! for it to end. What starts Echo VR from elsewhere runs this: Steam's library (on Linux
+//! also the Flatpak Steam's hand-off), WiVRn's list, desktop shortcuts, SteamVR's library.
+//! `--runtime` picks the route for this start only (WiVRn's list uses `wivrn`). On Linux
+//! it goes through Proton (`core::linux::play_from_steam`).
 //!
 //! What only the window can set up (Revive, EchoXR, Linux, an event build's account), or a
 //! start Windows blocked, is told in the window: `--play` leaves its word for it and opens
@@ -134,23 +134,13 @@ fn play_here(ask: &Ask) -> i32 {
             "Press PLAY in the launcher once: it gets EchoXR for this route.",
         );
     }
-    // The live build loads nEVR at its start: without it, or blocked, Windows only says
-    // "unable to start correctly".
-    if !event {
-        if let Some((file, _)) = loader_problem(&v.bin_dir()) {
-            return window(
-                "Windows blocked Echo VR's mod loader",
-                &format!("{file} (nEVR) is missing or can't be read, as a rule because antivirus took it. Press PLAY in the launcher: it offers to allow and repair it."),
-            );
-        }
-    }
     let this_start = LauncherState {
         profile: profile.clone(),
         ..state.clone()
     };
     if let Err(f) = ready::prepare_start(&this_start, &v) {
         match f.step {
-            Part::ClassicLobby | Part::EchoRelay | Part::Runtime => {
+            Part::ClassicLobby | Part::EchoRelay => {
                 tracing::error!("--play: {}: {f}", v.id);
                 return window(f.step.title(), &format!("{:#}", f.error));
             }
@@ -164,10 +154,21 @@ fn play_here(ask: &Ask) -> i32 {
                 tracing::error!("--play: {}: {f}", v.id);
                 return window(f.step.title(), &format!("{:#}", f.error));
             }
-            Part::Mods | Part::EchoRelayMods => tracing::warn!("--play: {}: {f}", v.id),
+            Part::Mods | Part::EchoRelayMods => {
+                tracing::warn!("--play: {}: {f}", v.id)
+            }
         }
     }
-    super::game_sign_in::renew_stored(&state.versions);
+    // The live build loads BugSplat64.dll (EchoLoader 2) at its start: without it, or
+    // blocked, Windows only says "unable to start correctly".
+    if !event {
+        if let Some((file, _)) = loader_problem(&v.bin_dir()) {
+            return window(
+                "Windows blocked Echo VR's mod loader",
+                &format!("{file} (EchoLoader 2) is missing or can't be read, as a rule because antivirus took it. Press PLAY in the launcher: it offers to allow and repair it."),
+            );
+        }
+    }
 
     let vd_streamer = (profile.runtime == Runtime::VirtualDesktop && !profile.through_echoxr())
         .then(launch::vd_streamer)
@@ -231,13 +232,7 @@ fn play_here(ask: &Ask) -> i32 {
     if let Some(l) = super::game::loader_failure(code).filter(|_| vd_streamer.is_none()) {
         return window(
             "Windows blocked Echo VR's mod loader",
-            &format!("Echo VR didn't start: {l} (code {:#x}), as a rule BugSplat64.dll, its mod loader (nEVR). Press PLAY in the launcher: it offers to allow and repair it.", code as u32),
-        );
-    }
-    if code == super::nevr::RUNTIME_REFUSED {
-        return window(
-            "nEVR couldn't start",
-            &super::nevr::runtime_refused_message(),
+            &format!("Echo VR didn't start: {l} (code {:#x}), as a rule BugSplat64.dll (EchoLoader 2). Press PLAY in the launcher: it offers to allow and repair it.", code as u32),
         );
     }
     if through_echoxr {

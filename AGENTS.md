@@ -12,12 +12,12 @@ people alike; [CONTRIBUTING.md](CONTRIBUTING.md) points here.
 
   `--after-update` is passed to the new launcher when its own update finishes.
 - `src/core/`: everything without UI.
-  - `launcher/`: installs, versions, mods, plugins, nEVR, updates, the launcher's own
+  - `launcher/`: installs, versions, mods (EchoLoader 2), plugins, updates, the launcher's own
     update (`self_update.rs`), channels (`update_check.rs`).
-  - `server_host/`: the game servers the Server host runs.
+  - `server_host/`: the built-in Echo-RS (`echo-rust-server`) game server host and supervisor.
   - `linux/`: Proton, Steam, the prefix, desktop fixes.
   - `logs.rs`: Upload logs.
-  - `signing.rs`, `nevr_release.rs`: signature checks, with pinned keys.
+  - `signing.rs`: signature checks, with pinned keys.
 - `src/ui/`: the egui interface. `launcher/` has the pages, `snapshot.rs` and
   `headless.rs` the screenshots, `cuts.rs` the check for text cut with "…".
 - `plugins/`: the first-party launcher plugins (Rust → WebAssembly components, own
@@ -121,7 +121,6 @@ These only work in debug builds:
 | `ECHOVR_UPDATE_MIRROR=<url>` | Fetches the launcher's own update from a test server. |
 | `ECHOVR_UPDATE_MANIFEST=<url>` | Reads that PC update manifest instead of the live one. |
 | `ECHOVR_CDN=<url>` or `off` | Uses another CDN, or none. |
-| `ECHOVR_NEVR_RELEASES=<url>` | Uses a mirror of nEVR's signed releases. Only releases signed with the pinned keys still pass. |
 | `ECHOVR_LOG_UPLOAD_URL=<url>` | Sends Upload logs to a local service. |
 
 New test hooks follow the same pattern: `cfg!(debug_assertions)` plus an `ECHOVR_*`
@@ -130,7 +129,7 @@ variable, with a doc comment that starts "Debug builds:".
 ### On a real system
 
 Unit tests and screenshots don't show that Echo VR starts. If a change touches installs,
-updates, nEVR, Proton/Steam, PLAY or the Server host, run it on a real Linux system as well:
+updates, EchoLoader 2, Proton/Steam, PLAY or the Server host, run it on a real Linux system as well:
 
 - Give the test launcher its own state, so it doesn't touch an installed launcher:
   `XDG_DATA_HOME=<dir> XDG_CACHE_HOME=<dir>`.
@@ -155,18 +154,16 @@ on Windows, say so in the commit or PR.
 - Write like the code around it. Doc comments are full sentences in plain English and say
   what something is for and why, not what each line does. Name the player-visible
   behaviour.
-- Comments in the code name the cases they handle by their real names (nEVR versions,
+- Comments in the code name the cases they handle by their real names (EchoLoader 2, Echo-RS,
   Proton, the Quest, Windows, Linux), as the existing ones do.
 - Text players see is short and plain. It says what happens and what to do, without
   jargon or blame.
 - Two words are kept apart:
   - **Plugins** are launcher apps (the rail's Plugins page, `docs/plugins`).
   - **Mods** are Echo VR add-ons (the Mods page).
-- nEVR is something Echo VR is updated to: write "update to nEVR", never "replace Echo
-  VR".
 - Credits and authors in plugin and mod manifests change only when the change asks for
   it.
-- Signature checks (`core::signing`, `core::nevr_release`) refuse by default. Never add a
+- Signature checks (`core::signing`) refuse by default. Never add a
   way around them, not even a debug one.
 - Crash dumps (`.dmp`), sign-in files and tokens never leave the player's machine, in
   Upload logs or anywhere else.

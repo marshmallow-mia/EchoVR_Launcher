@@ -103,17 +103,15 @@ fn blocks(text: &str) -> (Vec<String>, Option<String>) {
     (done, open)
 }
 
-/// How long a `[LOGIN]` block waits for nEVR's log to say the login failed.
+/// How long a `[LOGIN]` block waits for the game's log to say the login failed.
 const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 
-/// Follows the game's log of one start for login notices. A `[LOGIN]` block counts only
-/// when nEVR's log of the same start says the login failed ("to login failed"); without
-/// nEVR's log, only one with a code to pick does.
+/// Follows the game's log of one start for login notices. A `[LOGIN]` block counts when the
+/// game's log says the login failed (`to login failed`), or when it carries a Discord
+/// confirmation code (`>>> ... <<<`).
 #[derive(Debug)]
 pub struct LoginWatch {
     dir: PathBuf,
-    /// nEVR's log folders ([`super::nevr::log_dirs`]), where it confirms a failed login.
-    nevr_logs: Vec<PathBuf>,
     /// Only logs written since the start count.
     since: SystemTime,
     file: Option<PathBuf>,
@@ -121,18 +119,17 @@ pub struct LoginWatch {
     /// Lines read but not yet ending in a newline, and the block still open.
     partial: String,
     open: Option<String>,
-    /// Blocks waiting for nEVR's word, since when.
+    /// Blocks waiting for confirmation from the game's log, since when.
     pending: Vec<(LoginNotice, Instant)>,
 }
 
 impl LoginWatch {
-    /// For the game at install `root`, started at `since`; `nevr_logs`: nEVR's log folders.
-    pub fn new(root: &str, since: SystemTime, nevr_logs: Vec<PathBuf>) -> LoginWatch {
+    /// For the game at install `root`, started at `since`.
+    pub fn new(root: &str, since: SystemTime) -> LoginWatch {
         LoginWatch {
             dir: Path::new(root)
                 .join(paths::ARENA_DIR)
                 .join("_local/r14logs"),
-            nevr_logs,
             since,
             file: None,
             pos: 0,
@@ -154,10 +151,12 @@ impl LoginWatch {
         let failed = self.login_failed();
         let mut out = Vec::new();
         self.pending.retain(|(n, at)| {
+            if failed == Some(false) {
+                return false;
+            }
             let confirmed = match failed {
-                Some(f) => f,
-                // No nEVR log of this start: only a code to pick is clear enough.
-                None => n.code.is_some(),
+                Some(true) => true,
+                _ => n.code.is_some(),
             };
             if confirmed {
                 out.push(n.clone());
@@ -168,27 +167,35 @@ impl LoginWatch {
         out
     }
 
-    /// nEVR's log of this start (`None`: there is none yet).
-    fn nevr_log(&self) -> Option<String> {
-        let (log, _) = self
-            .nevr_logs
-            .iter()
-            .flat_map(|d| crate::core::logs::newest_in(d, crate::core::launcher::nevr::is_run_log))
-            .filter(|(_, t)| *t >= self.since)
-            .max_by_key(|(_, t)| *t)?;
-        std::fs::read_to_string(log).ok()
+    /// Reads the current game log of this start (`None`: none exists yet).
+    fn current_log(&self) -> Option<String> {
+        let path = self.file.clone().or_else(|| {
+            crate::core::logs::newest_in(&self.dir, |n| n.ends_with(".log"))
+                .into_iter()
+                .find(|(_, t)| *t >= self.since)
+                .map(|(p, _)| p)
+        })?;
+        std::fs::read_to_string(path).ok()
     }
 
-    /// Whether nEVR's log of this start says the login failed (`None`: there is none).
+    /// Whether the game's log of this start says the login failed (`Some(true)`), succeeded
+    /// (`Some(false)`), or hasn't said yet (`None`).
     fn login_failed(&self) -> Option<bool> {
-        Some(self.nevr_log()?.contains("to login failed"))
+        let log = self.current_log()?;
+        if log.contains("to login failed") {
+            Some(true)
+        } else if log.contains("to logged in") {
+            Some(false)
+        } else {
+            None
+        }
     }
 
-    /// Whether nEVR's log of this start says Meta's runtime couldn't make the headset's
+    /// Whether the game's log of this start says Meta's runtime couldn't make the headset's
     /// swap chain (the game stops before VR).
     pub fn swap_chain_failed(&self) -> bool {
-        self.nevr_log()
-            .is_some_and(|t| crate::core::launcher::nevr::swap_chain_failed(&t))
+        self.current_log()
+            .is_some_and(|t| t.contains("Failed to create OVR D3D swap chain:"))
     }
 
     /// The `[LOGIN]` blocks complete since the last call.
@@ -291,7 +298,7 @@ Select code >>> 58 <<<\n";
         let logs = dir.path().join(paths::ARENA_DIR).join("_local/r14logs");
         std::fs::create_dir_all(&logs).unwrap();
         let since = SystemTime::now() - std::time::Duration::from_secs(5);
-        let mut w = LoginWatch::new(&dir.path().to_string_lossy(), since, Vec::new());
+        let mut w = LoginWatch::new(&dir.path().to_string_lossy(), since);
         assert!(w.poll().is_empty());
         let file = logs.join("[r14(client)]-[10-04-2026]_[16-03-37]_312.log");
         let (head, tail) = LOG.split_at(LOG.find("Check your").unwrap());
@@ -309,58 +316,57 @@ Select code >>> 58 <<<\n";
         assert!(w.poll().is_empty());
     }
 
-    /// A game dir with its r14 log holding `log`, and nEVR's log folder holding `nevr`.
-    fn watch(log: &str, nevr: Option<&str>) -> (tempfile::TempDir, LoginWatch) {
+    /// A game dir with its r14 log holding `log`.
+    fn watch(log: &str) -> (tempfile::TempDir, LoginWatch) {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join(paths::ARENA_DIR).join("_local/r14logs");
         std::fs::create_dir_all(&logs).unwrap();
         let since = SystemTime::now() - std::time::Duration::from_secs(5);
         std::fs::write(logs.join("[r14(client)]-a.log"), log).unwrap();
-        let nevr_dir = dir.path().join("EchoVR/logs");
-        std::fs::create_dir_all(&nevr_dir).unwrap();
-        if let Some(n) = nevr {
-            std::fs::write(nevr_dir.join("nevr-2026-10-04T16-03-37.000.jsonl"), n).unwrap();
-        }
-        let w = LoginWatch::new(&dir.path().to_string_lossy(), since, vec![nevr_dir]);
+        let w = LoginWatch::new(&dir.path().to_string_lossy(), since);
         (dir, w)
     }
 
     #[test]
-    fn sees_the_swap_chain_fail_in_nevrs_log() {
-        let failed = r#"{"level":"error","msg":"[EVR] Failed to create OVR D3D swap chain: "}"#;
-        let (_d, w) = watch("", Some(failed));
+    fn sees_the_swap_chain_fail_in_the_game_log() {
+        let failed = "[10-04-2026] [16:03:41]: Failed to create OVR D3D swap chain: -1\n";
+        let (_d, w) = watch(failed);
         assert!(w.swap_chain_failed());
-        let (_d, w) = watch("", Some(r#"{"msg":"[EVR] Successfully created device."}"#));
+        let (_d, w) = watch("[10-04-2026] [16:03:41]: Successfully created device.\n");
         assert!(!w.swap_chain_failed());
-        let (_d, w) = watch("", None);
+        let (_d, w) = watch("");
         assert!(!w.swap_chain_failed());
     }
 
     #[test]
-    fn a_block_counts_once_nevr_says_the_login_failed() {
-        let failed = r#"{"msg":"[EVR] [NETGAME] NetGame switching state (from logging in, to login failed)"}"#;
+    fn a_block_counts_once_the_log_says_the_login_failed() {
         let msg = "[10-04-2026] [16:03:41]: [LOGIN] [XPID:OVR-ORG-1 /\nDiscord:1]\nThis account is suspended.\n";
-        let (_d, mut w) = watch(msg, Some(failed));
-        w.poll();
+        let failed = format!(
+            "{msg}[10-04-2026] [16:03:42]: [NETGAME] NetGame switching state (from logging in, to login failed)\n"
+        );
+        let (_d, mut w) = watch(&failed);
         let n = w.poll();
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].message, "This account is suspended.");
         // A [LOGIN] line of a login that went through: never a card.
-        let (_d, mut w) = watch(msg, Some(r#"{"msg":"to logged in"}"#));
+        let ok = format!(
+            "{msg}[10-04-2026] [16:03:42]: [NETGAME] NetGame switching state (from logging in, to logged in)\n"
+        );
+        let (_d, mut w) = watch(&ok);
+        assert!(w.poll().is_empty());
+        assert!(w.poll().is_empty());
+        // Without a failure line: only one with a code counts.
+        let (_d, mut w) = watch(msg);
         w.poll();
         assert!(w.poll().is_empty());
-        // Without nEVR's log of this start: only one with a code counts.
-        let (_d, mut w) = watch(msg, None);
-        w.poll();
-        assert!(w.poll().is_empty());
-        let (_d, mut w) = watch(LOG, None);
+        let (_d, mut w) = watch(LOG);
         w.poll();
         assert_eq!(w.poll()[0].code.as_deref(), Some("58"));
     }
 
     #[test]
     fn reads_a_last_line_without_a_newline() {
-        let (_d, mut w) = watch(LOG.trim_end_matches('\n'), None);
+        let (_d, mut w) = watch(LOG.trim_end_matches('\n'));
         w.poll();
         assert_eq!(w.poll()[0].code.as_deref(), Some("58"));
     }

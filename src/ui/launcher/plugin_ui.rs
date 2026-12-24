@@ -4,11 +4,10 @@
 //! it what the player did on the page.
 //!
 //! A secret field's text stays here (`secrets`): the plugin only learns that something was
-//! typed, and a service that needs it ([`super::plugin_services`]) reads it from here.
+//! typed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use eframe::egui;
 
@@ -17,7 +16,6 @@ use super::{hero, panel, Dashboard};
 use crate::core::launcher::plugins::{self as core, Installed};
 use crate::core::launcher::store::{GameServer, PackServer, ServerKind};
 use crate::core::plugin_host::{self as ph, types, Cmd, Node, Out, Running, Shared, UiEvent};
-use crate::core::server_host::{events, status};
 use crate::ui::design::{self, dz, Dr};
 use crate::ui::kit::Kit;
 use crate::ui::style::Icon;
@@ -32,8 +30,6 @@ const ROW_H: f32 = 60.0;
 const ROW_LINE_H: f32 = 24.0;
 const ROW_GAP: f32 = 10.0;
 const LINE_H: f32 = 22.0;
-/// Console lines kept per log.
-const LOG_LINES: usize = 5000;
 /// How deep containers may nest (a node that names itself stops here).
 const DEPTH: usize = 6;
 /// A plugin's question (the one whose [`CodeView::asked`] is set asked it).
@@ -50,7 +46,6 @@ pub(super) struct CodeView {
     drafts: HashMap<String, (String, String)>,
     /// What was typed into its secret fields, by field id: never sent to it.
     pub secrets: HashMap<String, String>,
-    logs: HashMap<u32, LogStream>,
     scroll: [f32; 2],
     /// Its question that is up: (its id, how many buttons).
     asked: Option<(String, u32)>,
@@ -61,52 +56,6 @@ pub(super) struct CodeView {
     drawn: std::collections::HashSet<String>,
     /// Snapshots: what the player "did" before the page is drawn, sent once it starts.
     queued: Vec<UiEvent>,
-}
-
-/// A server's console, tailed here for a `log-view`.
-struct LogStream {
-    tail: status::Tail,
-    lines: VecDeque<String>,
-    scroll: f32,
-    follow: bool,
-    read_at: Option<std::time::Instant>,
-    /// When its `log-view` was last drawn: a console nobody looks at (another tab of the
-    /// page) is neither read nor does it ask for frames.
-    drawn_at: Option<std::time::Instant>,
-    /// Counts the changes of `lines`.
-    changes: u64,
-    /// `lines` as shown, and what they were made for (filter, noise, `changes`): made
-    /// again only when one of those changes, not every frame (5000 lines, a JSON parse
-    /// each).
-    shown: Vec<String>,
-    shown_for: Option<(String, bool, u64)>,
-}
-
-/// How long after its last frame a console still counts as looked at.
-const LOG_WATCHED: Duration = Duration::from_millis(1500);
-/// How much of its log a console shows when it opens, or comes back on screen.
-const LOG_BACK: u64 = 2 * 1024 * 1024;
-
-impl LogStream {
-    fn new(dir: &std::path::Path) -> LogStream {
-        LogStream {
-            tail: status::Tail::new(dir, LOG_BACK),
-            lines: VecDeque::new(),
-            scroll: 0.0,
-            follow: true,
-            read_at: None,
-            drawn_at: None,
-            changes: 0,
-            shown: Vec::new(),
-            shown_for: None,
-        }
-    }
-
-    /// Whether its view is on screen (or was never drawn yet: it fills for its first
-    /// frame).
-    fn watched(&self) -> bool {
-        self.drawn_at.is_none_or(|t| t.elapsed() < LOG_WATCHED)
-    }
 }
 
 impl CodeView {
@@ -121,11 +70,6 @@ impl CodeView {
     #[cfg(test)]
     pub fn settled(&self) -> bool {
         self.running.is_none() || self.page.is_some() || self.stopped.is_some()
-    }
-
-    /// Something to send it from a worker.
-    pub fn sender(&self) -> Option<std::sync::mpsc::Sender<Cmd>> {
-        self.running.as_ref().map(Running::sender)
     }
 }
 
@@ -151,6 +95,12 @@ fn shared(d: &Dashboard, p: &Installed) -> Shared {
         relay_name: account.name,
         relay_password: account.password,
         granted: pl::granted_now(d, p),
+        secrets: d
+            .plugins
+            .code
+            .get(&p.page.id)
+            .map(|v| v.secrets.clone())
+            .unwrap_or_default(),
         fake_net: d.demo.then_some(demo_net as ph::FakeNet),
     }
 }
@@ -179,10 +129,6 @@ fn demo_net(url: &str) -> (u16, String) {
 /// Every running schema 2 plugin, each frame: what they sent, the answers to their
 /// questions, what they know of the launcher.
 pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
-    // A server was started without Echo VR on this PC.
-    if !d.demo && crate::core::server_host::take_game_wanted() {
-        super::plugin_services::ask_for_game(d);
-    }
     // The answer to a plugin's question.
     if let Some(a) = d.dialogs.take(ASK_KEY) {
         if let Some(v) = d.plugins.code.values_mut().find(|v| v.asked.is_some()) {
@@ -222,6 +168,7 @@ pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
                     s.relay_name = now.relay_name;
                     s.relay_password = now.relay_password;
                     s.granted = now.granted;
+                    s.secrets = now.secrets;
                 }
                 r.rx.try_iter().collect()
             }
@@ -229,36 +176,6 @@ pub(super) fn tick(d: &mut Dashboard, ctx: &egui::Context) {
         };
         for o in outs {
             handle(d, ctx, &p, o);
-        }
-        // Its consoles.
-        if let Some(v) = d.plugins.code.get_mut(&id) {
-            let mut watched = false;
-            for l in v.logs.values_mut().filter(|l| l.watched()) {
-                watched = true;
-                if l.read_at
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-                {
-                    // Back on screen after a while: from the log's last 2 MB, as when it
-                    // opened, rather than all it missed (4 MB a frame on this thread).
-                    let away = l.read_at.is_some_and(|t| t.elapsed() > 2 * LOG_WATCHED);
-                    if away && l.tail.skip_to_last(LOG_BACK) {
-                        l.lines.clear();
-                        l.changes += 1;
-                    }
-                    l.read_at = Some(std::time::Instant::now());
-                    let new = l.tail.read();
-                    if !new.is_empty() {
-                        l.changes += 1;
-                        l.lines.extend(new);
-                        while l.lines.len() > LOG_LINES {
-                            l.lines.pop_front();
-                        }
-                    }
-                }
-            }
-            if watched && v.shown {
-                ctx.request_repaint_after(Duration::from_millis(500));
-            }
         }
     }
 }
@@ -338,26 +255,6 @@ fn handle(d: &mut Dashboard, ctx: &egui::Context, p: &Installed, o: Out) {
         Out::SettingsChanged => {
             pl::settings_changed(d, p);
         }
-        Out::Service { ticket, op, args } => {
-            super::plugin_services::start(d, ctx, p, ticket, &op, args);
-        }
-        Out::OpenLog { log, server } => {
-            let dir = crate::core::server_host::server_dir(&server);
-            if let Some(v) = d.plugins.code.get_mut(&id) {
-                v.logs.insert(log, LogStream::new(&dir));
-            }
-        }
-        Out::CopyLog { log, filter } => {
-            let lines = d
-                .plugins
-                .code
-                .get(&id)
-                .and_then(|v| v.logs.get(&log))
-                .map(|l| shown_lines(&l.lines, &filter, true))
-                .unwrap_or_default();
-            ctx.copy_text(lines.join("\n"));
-            d.notify("Copied the console");
-        }
         Out::Stopped { why, restart } => {
             if let Some(v) = d.plugins.code.get_mut(&id) {
                 v.stopped = Some((why, restart));
@@ -400,48 +297,6 @@ fn game_server(d: &Dashboard, p: &Installed, s: ph::ServerAsk) -> GameServer {
         },
         display_name,
         plugin: p.page.id.clone(),
-    }
-}
-
-/// Pure: a console's lines as shown: cleaned (a jsonl record's time, level and message),
-/// nEVR's noise left out unless `noise`, only those containing `filter` (any case).
-pub(super) fn shown_lines(lines: &VecDeque<String>, filter: &str, noise: bool) -> Vec<String> {
-    let filter = filter.trim().to_lowercase();
-    lines
-        .iter()
-        .filter_map(|raw| {
-            let clean = events::clean(raw);
-            if !noise && events::is_noise(&clean) {
-                return None;
-            }
-            let line = match events::level(raw) {
-                Some(level) => {
-                    let ts = serde_json::from_str::<serde_json::Value>(raw)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("ts")
-                                .and_then(|t| t.as_str())
-                                .map(|t| t.get(11..19).unwrap_or("").to_string())
-                        })
-                        .unwrap_or_default();
-                    format!("{ts} {level:<5} {clean}")
-                }
-                None => clean,
-            };
-            (filter.is_empty() || line.to_lowercase().contains(&filter)).then_some(line)
-        })
-        .collect()
-}
-
-fn line_color(l: &str) -> egui::Color32 {
-    if l.starts_with("[host]") {
-        design::LINK
-    } else if l.contains("FATAL") || l.contains(" error ") || l.contains("\"level\":\"error\"") {
-        design::DANGER
-    } else if l.contains(" warn ") || l.contains("\"level\":\"warn\"") {
-        design::QUEST_WARN
-    } else {
-        design::BODY
     }
 }
 
@@ -584,6 +439,11 @@ pub(super) fn show(d: &mut Dashboard, kit: &mut Kit, ctx: &egui::Context, p: &In
             }
             typed.extend(events);
             events = typed;
+        }
+        if let Some(r) = &v.running {
+            if let Ok(mut s) = r.shared.lock() {
+                s.secrets = v.secrets.clone();
+            }
         }
         for e in events {
             v.event(e);
@@ -1050,20 +910,86 @@ fn draw_node(
         }
         Node::Choice(c) => {
             k.caption(x, y, &c.label);
-            let shown = c
-                .options
-                .iter()
-                .find(|(v, _)| *v == c.selected)
-                .or(c.options.first())
-                .map_or_else(|| "None".to_string(), |(_, t)| t.clone());
-            let items: Vec<MenuItem> = c
-                .options
-                .iter()
-                .map(|(_, t)| MenuItem::row(t, ""))
-                .collect();
-            if let Some(n) = k.menu_button(key, &shown, &items, x, y + dz(LABEL_H), w, BTN_H, "") {
-                if c.enabled {
-                    events.push(UiEvent::Changed(c.id.clone(), c.options[n].0.clone()));
+            if c.id.starts_with("radio:") {
+                let ry = y + dz(LABEL_H);
+                let radius = dz(9.0);
+                let mut rx = x;
+                for (n, (val, label)) in c.options.iter().enumerate() {
+                    let selected = *val == c.selected;
+                    let g = k.label_galley(
+                        label,
+                        design::din(16.0),
+                        if c.enabled {
+                            if selected {
+                                design::TEXT
+                            } else {
+                                design::BODY
+                            }
+                        } else {
+                            design::GREY
+                        },
+                        f32::INFINITY,
+                    );
+                    let item_w = radius * 2.0 + dz(10.0) + g.size().x + dz(16.0);
+                    let rect = k.rect(rx, ry, item_w, BTN_H);
+                    let resp = k.ui.interact(
+                        rect,
+                        egui::Id::new((key, "radio", n)),
+                        if c.enabled {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
+                    let center = egui::pos2(rect.min.x + radius + dz(4.0), rect.center().y);
+                    let stroke_color = if selected {
+                        design::BLUE
+                    } else if resp.hovered() && c.enabled {
+                        design::TEXT
+                    } else {
+                        design::GREY
+                    };
+                    k.ui.painter().circle_stroke(
+                        center,
+                        radius,
+                        egui::Stroke::new(dz(2.0), stroke_color),
+                    );
+                    if selected {
+                        k.ui.painter().circle_filled(
+                            center,
+                            radius * 0.52,
+                            if c.enabled {
+                                design::BLUE
+                            } else {
+                                design::GREY
+                            },
+                        );
+                    }
+                    let ty = ry + (BTN_H - g.size().y) / 2.0;
+                    k.put(rx + radius * 2.0 + dz(12.0), ty, g);
+                    if resp.clicked() && c.enabled && !selected {
+                        events.push(UiEvent::Changed(c.id.clone(), val.clone()));
+                    }
+                    rx += item_w + dz(12.0);
+                }
+            } else {
+                let shown = c
+                    .options
+                    .iter()
+                    .find(|(v, _)| *v == c.selected)
+                    .or(c.options.first())
+                    .map_or_else(|| "None".to_string(), |(_, t)| t.clone());
+                let items: Vec<MenuItem> = c
+                    .options
+                    .iter()
+                    .map(|(_, t)| MenuItem::row(t, ""))
+                    .collect();
+                if let Some(n) =
+                    k.menu_button(key, &shown, &items, x, y + dz(LABEL_H), w, BTN_H, "")
+                {
+                    if c.enabled {
+                        events.push(UiEvent::Changed(c.id.clone(), c.options[n].0.clone()));
+                    }
                 }
             }
         }
@@ -1241,203 +1167,66 @@ fn chip(k: &Kit, x: f32, y: f32, text: &str, tone: types::Tone) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_log(
-    d: &mut Dashboard,
+    _d: &mut Dashboard,
     k: &mut Kit,
-    id: &str,
+    _id: &str,
     l: &types::LogView,
     x: f32,
     y: f32,
     w: f32,
     key: &str,
 ) {
-    let lh = dz(LINE_H);
-    let area_h = lh * l.lines.clamp(4, 60) as f32;
-    let Some(stream) = d
-        .plugins
-        .code
-        .get_mut(id)
-        .and_then(|v| v.logs.get_mut(&l.log))
-    else {
-        k.caps_text(x, y, w, "No console.", 15.0, design::GREY, 0.0);
-        return;
-    };
-    // Looked at again after another tab: read what came since, in the next frame.
-    if !stream.watched() {
-        stream.read_at = None;
-        k.ui.ctx().request_repaint();
-    }
-    stream.drawn_at = Some(std::time::Instant::now());
-    let made_for = (l.filter.clone(), l.noise, stream.changes);
-    if stream.shown_for.as_ref() != Some(&made_for) {
-        stream.shown = shown_lines(&stream.lines, &l.filter, l.noise);
-        stream.shown_for = Some(made_for);
-    }
-    let shown = std::mem::take(&mut stream.shown);
-    let content = shown.len() as f32 * lh;
-    if l.follow && stream.follow {
-        stream.scroll = (content - area_h).max(0.0);
-    }
-    let before = stream.scroll;
-    k.scroll_area(
-        &format!("{key}-log"),
-        x,
-        y,
-        w + dz(16.0),
-        area_h,
-        content,
-        &mut stream.scroll,
+    let h = dz(LINE_H) * l.lines.clamp(4, 60) as f32 + dz(8.0);
+    let r = k.rect(x, y, w, h);
+    k.ui.painter()
+        .rect_filled(r, dz(6.0), egui::Color32::from_black_alpha(150));
+    k.ui.painter().rect_stroke(
+        r,
+        dz(6.0),
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)),
+        egui::StrokeKind::Inside,
     );
-    if stream.scroll < before - 0.5 {
-        stream.follow = false;
-    } else if content - area_h - stream.scroll < 1.0 {
-        stream.follow = true;
-    }
-    let scroll = stream.scroll;
-    k.ui.painter().rect_filled(
-        k.rect(x - dz(6.0), y - dz(4.0), w + dz(12.0), area_h + dz(8.0)),
-        dz(4.0),
-        egui::Color32::from_rgba_unmultiplied(6, 2, 16, 200),
+    let lines = crate::core::plugin_host::server_host_service::console_lines(&l.filter);
+    let inner = r.shrink2(egui::vec2(dz(10.0), dz(6.0)));
+    let mut child = k.ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
     );
-    let font = egui::FontId::monospace(dz(14.5));
-    k.clipped(x - dz(6.0), y, w + dz(12.0), area_h, |k| {
-        let first = (scroll / lh).floor().max(0.0) as usize;
-        let n = (area_h / lh).ceil() as usize + 1;
-        for (i, line) in shown.iter().enumerate().skip(first).take(n) {
-            let ly = y - scroll + i as f32 * lh;
-            let text: String = line.chars().take(400).collect();
-            k.ui.painter().text(
-                k.rect(x, ly, 1.0, lh).left_center(),
-                egui::Align2::LEFT_CENTER,
-                text,
-                font.clone(),
-                line_color(line),
-            );
-        }
-    });
-    if shown.is_empty() {
-        let note = if stream.lines.is_empty() {
-            "Nothing yet: the console fills while the server runs."
-        } else {
-            "No line matches."
-        };
-        k.caps_text(x, y + dz(10.0), w, note, 15.0, design::GREY, 0.0);
-    }
-    stream.shown = shown;
-}
-
-/// Snapshots: Server host with four made-up servers (three running, one waiting to start
-/// again), on its tab or card of variant `v`; not there for any other variant.
-pub(super) fn snap_server_host(d: &mut Dashboard, v: Option<super::SnapVariant>) {
-    use super::SnapVariant as V;
-    use crate::core::server_host::{self as host, Account, Config, SignIn};
-    use status::{State, Status};
-    let id = host::PLUGIN_ID;
-    d.plugins.list.retain(|p| p.page.id != id);
-    stop(d, id);
-    let queued = match v {
-        Some(V::ServerHost | V::HostOnly | V::HostOnlySettings | V::HostOnlyInstall) => vec![],
-        Some(V::ServerHostConsole) => vec![UiEvent::Tab("tab".into(), 1)],
-        Some(V::ServerHostDoctor) => vec![UiEvent::Tab("tab".into(), 2)],
-        Some(V::ServerHostEdit) => vec![UiEvent::Clicked("servers/echo-2/edit".into())],
-        Some(V::ServerHostSettings) => vec![UiEvent::Clicked("settings".into())],
-        _ => return,
-    };
-    let dir = std::env::temp_dir().join("echovr-snap-server-host");
-    host::snap_dir(dir.clone());
-    let _ = std::fs::remove_dir_all(&dir);
-    let t = crate::core::echovrce::now();
-    let mut cfg = Config {
-        account: Account {
-            sign_in: SignIn::Device,
-            discord_id: "123456789012345678".into(),
-            user_id: "u".into(),
-            username: "mias-servers".into(),
-        },
-        ..Config::default()
-    };
-    cfg.publisher_lock = "echovrce".into();
-    let _ = cfg.add(4);
-    for (i, s) in cfg.servers.iter_mut().enumerate() {
-        s.run = i < 3;
-        s.regions = "uwu".into();
-    }
-    cfg.servers[1].guilds = "1234567890".into();
-    let _ = cfg.save();
-    for (i, (name, state, matches)) in [
-        ("echo-1", State::InSession, 6),
-        ("echo-2", State::Registered, 3),
-        ("echo-3", State::Backoff, 0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut s = Status {
-            name: name.into(),
-            state,
-            since: t - 47 * 60,
-            // Written again for each shot, which takes seconds: fresh for its 45 s. (One
-            // from the future reads as old, as after the clock went back.)
-            updated: t,
-            port: host::FIRST_PORT + i as u16,
-            public_ip: "203.0.113.7".into(),
-            runtime: "5.4.3+0.3caed2ef".into(),
-            matches,
-            restarts: matches.max(2),
-            ..Status::default()
-        };
-        if state == State::Backoff {
-            s.reason = Some(events::Reason::UdpUnreachable);
-            s.last_error =
-                "[NEVR.FATAL] registration rejected by ServerDB code=10 (broadcaster unreachable)"
-                    .into();
-            s.next_start = t + 37;
-        }
-        let sd = host::server_dir(name);
-        let _ = std::fs::create_dir_all(&sd);
-        let _ = status::write(&sd, &s);
-    }
-    let console = [
-        "[host] starting echo-1 on port 6792 (HTTP API 7792)",
-        r#"{"ts":"2026-10-23T15:45:44.072Z","level":"info","msg":"[NEVR.PATCH] NEVR-BUILD 5.4.3 3caed2ef1064f4f55b734bfec1a0047d865464d9"}"#,
-        r#"{"ts":"2026-10-23T15:45:51.648Z","level":"info","msg":"[NEVR.WS] login injected xpid=OVR-ORG-123456789012345678 platform=4 conn=1 (login)"}"#,
-        r#"{"ts":"2026-10-23T15:45:52.321Z","level":"info","msg":"[NEVR.WS] LOGIN SUCCESS"}"#,
-        r#"{"ts":"2026-10-23T15:45:52.519Z","level":"info","msg":"[EVR] Beginning multiplayer"}"#,
-        r#"{"ts":"2026-10-23T15:45:52.655Z","level":"info","msg":"[EVR] Dedicated: broadcaster initialized at [192.168.1.20:6792]"}"#,
-        r#"{"ts":"2026-10-23T15:45:55.622Z","level":"info","msg":"[NEVR.SERVERDB] Connecting to ServerDB at ws://g.echovrce.com:80/nevr"}"#,
-        r#"{"ts":"2026-10-23T15:45:56.104Z","level":"info","msg":"[EVR] Dedicated: registered as 0xE4A74026793A4079 at [192.168.1.20/203.0.113.7:6792]"}"#,
-        "[host] READY: registered as 203.0.113.7:6792",
-        r#"{"ts":"2026-10-23T15:52:10.880Z","level":"info","msg":"[NEVR.GAMESERVER] session starting session_id=7a1c-44 mode=echo_arena"}"#,
-        r#"{"ts":"2026-10-23T15:52:11.002Z","level":"warn","msg":"[NEVR.PATCH] slow frame 41 ms (tick 120)"}"#,
-    ];
-    let _ = std::fs::write(
-        host::server_dir("echo-1").join(status::CONSOLE),
-        console.join("\n") + "\n",
-    );
-    let (page, _) = core::read_description(include_str!(
-        "../../../docs/plugins/server-host/plugin.json"
-    ));
-    let Some(page) = page else {
-        return;
-    };
-    d.plugins.list.push(Installed {
-        from_catalog: Some(page.version.clone()),
-        page: Arc::new(page),
-        dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/plugins/server-host"),
-        first_party: true,
-        ..Default::default()
-    });
-    d.plugins.code.entry(id.into()).or_default().queued = queued;
-}
-
-/// Snapshots: the made-up Doctor's checks (`plugin_services`' doctor in demo mode).
-pub(super) fn snap_checks() -> serde_json::Value {
-    let c = |name: &str, level: &str, text: &str, fix: &str, label: &str| serde_json::json!({"name": name, "level": level, "text": text, "fix": fix, "label": label});
-    serde_json::json!([
-        c("Game", "good", "Live build with nEVR 5.4.3+0.3caed2ef.", "", ""),
-        c("Account", "good", "Signs in as mias-servers (linked).", "", ""),
-        c("Disk", "good", "212 GB free.", "", ""),
-        c("Ports", "bad", "In use by another program: 6795 (echo-4). Give the server another port.", "", ""),
-        c("Address", "good", "This PC is 203.0.113.7 on the internet. Forward each server's port (UDP and TCP) to this PC with the same number outside (6792, 6793, 6794, 6795): EchoVRCE checks it when a server registers.", "", ""),
-        c("Firewall", "warn", "Windows Firewall may block port(s) 6795.", "firewall", "Let them in"),
-    ])
+    child.set_clip_rect(inner);
+    egui::ScrollArea::vertical()
+        .id_salt((key, "log-scroll"))
+        .auto_shrink([false, false])
+        .stick_to_bottom(l.follow)
+        .show(&mut child, |ui| {
+            if lines.is_empty() {
+                ui.label(
+                    egui::RichText::new("No server output yet.")
+                        .monospace()
+                        .size(dz(13.5))
+                        .color(design::GREY),
+                );
+                return;
+            }
+            for line in &lines {
+                let lower = line.to_ascii_lowercase();
+                let color = if line.starts_with("[host]") {
+                    design::BLUE
+                } else if lower.contains("error") || lower.contains("panic") {
+                    design::DANGER
+                } else if lower.contains("warn") {
+                    design::QUEST_WARN
+                } else {
+                    design::BODY
+                };
+                ui.label(
+                    egui::RichText::new(line)
+                        .monospace()
+                        .size(dz(13.5))
+                        .color(color),
+                );
+            }
+        });
+    k.ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(500));
 }

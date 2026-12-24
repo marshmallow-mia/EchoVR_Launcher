@@ -4,9 +4,8 @@
 //! A plugin gets no files, no network and no clock: only the imports in
 //! [`imports`], and each of them checks what the player allowed it
 //! ([`crate::core::launcher::plugin_permissions`]). Secrets never enter the sandbox: the
-//! classic lobbies password is filled into a request by the launcher, a password typed into
-//! a plugin's secret field stays here, and the services that need a sign-in
-//! ([`services`]) run in the launcher.
+//! classic lobbies password is filled into a request by the launcher, and a password typed
+//! into a plugin's secret field stays here.
 //!
 //! Each plugin runs on a thread of its own ([`spawn`]) that owns its instance: the page
 //! sends it what happened ([`Cmd`]) and draws what it answers ([`Out`]). A call that runs
@@ -14,7 +13,7 @@
 //! wasmtime, and the launcher keeps running: the page offers to start it again.
 
 mod imports;
-pub mod services;
+pub mod server_host_service;
 #[cfg(test)]
 mod tests;
 
@@ -140,6 +139,9 @@ pub struct Shared {
     pub relay_password: String,
     /// What the player allowed it.
     pub granted: Permissions,
+    /// What was typed into secret fields on the plugin's page, by field id: stays on the
+    /// host side for services that accept a secret (never handed back to the plugin).
+    pub secrets: HashMap<String, String>,
     /// Snapshots: made-up answers to its requests (by address) instead of the network.
     pub fake_net: Option<FakeNet>,
 }
@@ -251,22 +253,6 @@ pub enum Out {
     ResetServer,
     /// Its settings changed (forms read them again).
     SettingsChanged,
-    /// A service operation that runs in the launcher ([`services::start`]); its answer
-    /// goes back as `ServiceDone(ticket, …)`.
-    Service {
-        ticket: u32,
-        op: String,
-        args: Value,
-    },
-    /// A log stream for a `log-view`: a server's console.
-    OpenLog {
-        log: u32,
-        server: String,
-    },
-    CopyLog {
-        log: u32,
-        filter: String,
-    },
     /// It stopped: why, and whether it may be started again.
     Stopped {
         why: String,
@@ -291,11 +277,6 @@ impl Running {
 
     pub fn event(&self, e: UiEvent) {
         self.send(Cmd::Event(e));
-    }
-
-    /// Something for the plugin from elsewhere (a worker's answer).
-    pub fn sender(&self) -> Sender<Cmd> {
-        self.tx.clone()
     }
 }
 
@@ -342,7 +323,6 @@ pub struct HostState {
     in_flight: usize,
     notices: Vec<Instant>,
     storage: Option<BTreeMap<String, String>>,
-    logs: HashMap<u32, String>,
 }
 
 impl HostState {
@@ -374,7 +354,6 @@ impl HostState {
             in_flight: 0,
             notices: Vec::new(),
             storage: None,
-            logs: HashMap::new(),
         }
     }
 

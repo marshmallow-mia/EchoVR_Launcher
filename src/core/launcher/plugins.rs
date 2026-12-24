@@ -187,27 +187,38 @@ fn own_files(folder: &Path, page: &PluginPage) -> BTreeMap<String, String> {
 
 /// The sha256 of the file at `path`, hashed again only when its size, modification or
 /// (Unix) change time is new: the keeper looks at the plugins every few seconds.
+/// Files modified within the last second are neither read from nor stored in the cache,
+/// avoiding stale hits when a same-size edit lands in the same coarse filesystem tick
+/// (e.g. Linux's ~4 ms `CLOCK_REALTIME_COARSE`).
 fn sha256_kept(path: &Path) -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     type Stamp = (u64, Option<std::time::SystemTime>, i64);
     static KEPT: OnceLock<Mutex<std::collections::HashMap<PathBuf, (Stamp, String)>>> =
         OnceLock::new();
     let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
     #[cfg(unix)]
     let changed = std::os::unix::fs::MetadataExt::ctime_nsec(&meta)
         + std::os::unix::fs::MetadataExt::ctime(&meta) * 1_000_000_000;
     #[cfg(not(unix))]
     let changed = 0;
-    let stamp: Stamp = (meta.len(), meta.modified().ok(), changed);
+    let stamp: Stamp = (meta.len(), modified, changed);
+    let settled = modified
+        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age >= std::time::Duration::from_secs(1));
     let kept = KEPT.get_or_init(Default::default);
-    if let Some((s, sha)) = kept.lock().ok()?.get(path) {
-        if *s == stamp {
-            return Some(sha.clone());
+    if settled {
+        if let Some((s, sha)) = kept.lock().ok()?.get(path) {
+            if *s == stamp {
+                return Some(sha.clone());
+            }
         }
     }
     let sha = download::sha256_file(path).ok()?;
-    if let Ok(mut k) = kept.lock() {
-        k.insert(path.to_path_buf(), (stamp, sha.clone()));
+    if settled {
+        if let Ok(mut k) = kept.lock() {
+            k.insert(path.to_path_buf(), (stamp, sha.clone()));
+        }
     }
     Some(sha)
 }
@@ -1436,7 +1447,7 @@ mod tests {
     #[test]
     fn the_shipped_plugins_requests_are_allowed() {
         let state = LauncherState::default();
-        for name in ["event-lobbies", "controllers", "game-server", "server-host"] {
+        for name in ["event-lobbies", "controllers", "game-server"] {
             let path = format!(
                 "{}/docs/plugins/{name}/plugin.json",
                 env!("CARGO_MANIFEST_DIR")

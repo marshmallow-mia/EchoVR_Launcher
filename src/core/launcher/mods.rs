@@ -1,18 +1,15 @@
-//! Mods: the plugins nEVR runtime loads in a live PC version's `bin/win10` (see
-//! [`super::nevr`]).
+//! Mods: the plugins EchoLoader 2 loads in a live PC version's `bin/win10`.
 //!
-//! nEVR is the game's crash reporter, `BugSplat64.dll`; it loads the plugins in
-//! `plugins/` that `_local/config.yaml` lists, and the launcher writes that list before
-//! every start ([`prepare`]): the DLLs in `plugins/` (the community update's), with its own
-//! choices applied. The update owns its plugins and `asset_patches/manifest.json` (Update
-//! puts them back, Verify reports a change), so the launcher never edits them. It writes:
-//! - `_local/launcher-mods.json`, its choices: mods on or off, a plugin on or off, a
-//!   plugin's arguments, and the plugins it added (each with its checksum, checked before
-//!   the plugin is listed);
+//! EchoLoader 2 (`BugSplat64.dll`) reads `echoloader.json` (`plugins_dir: "plugins-active"`),
+//! which the launcher syncs from `plugins/` before every start ([`prepare`]). The update
+//! owns its plugins and `asset_patches/manifest.json` (Update puts them back, Verify
+//! reports a change), so the launcher never edits them. It writes:
+//! - `_local/launcher-mods.json`, its choices: mods on or off, local plugins on or off, a
+//!   plugin on or off, a plugin's arguments, and the plugins it added (each with its
+//!   checksum, checked before the plugin is mirrored into `plugins-active/`);
 //! - `asset_patches/manifest.local.json`: asset patches on or off;
+//! - `echoloader.local.json`: per-plugin arguments for EchoLoader 2;
 //! - the plugin files it installed itself (from the mods catalogue, or from disk).
-//!
-//! What nEVR did with them at the last start is in its log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +21,6 @@ use serde_json::{Map, Value};
 
 use super::catalog;
 use super::mod_release::{self, ReleaseSpec};
-use super::nevr::{self, PluginLine};
 use super::packs::{self, PackRecord, PackSpec};
 use super::plugin_settings;
 use super::store::{InstalledVersion, LauncherState, PackServer, RelayAccount};
@@ -32,86 +28,145 @@ use super::versions::Step;
 use crate::core::{download, paths};
 
 pub const CATALOG_URL: &str = "https://release.echovr.de/launcher/mods.json";
-/// The loader's slot: the crash reporter the game imports.
+/// The loader's slot: the crash reporter the game imports (EchoLoader 2).
 pub const SLOT: &str = "BugSplat64.dll";
+/// Retired nEVR runtime file name, reserved and actively purged.
+pub const NEVR_RUNTIME: &str = "nevr-runtime.dll";
 /// The game's own crash reporter (the live build's, from its file manifest).
-const STOCK_SLOT_SHA256: &str = "618e34d3bfde69846c0202d42951366bff5e03cd2885b6825f55e09fb2cf160b";
-/// The launcher's choices, in the game's `_local` beside `config.yaml`.
+pub(crate) const STOCK_SLOT_SHA256: &str =
+    "618e34d3bfde69846c0202d42951366bff5e03cd2885b6825f55e09fb2cf160b";
+/// Primary CDN for the stock Echo VR `BugSplat64.dll`.
+pub const STOCK_BUGSPLAT_PRIMARY_URL: &str = "https://cdn.readyatdusk.com/pc/base/BugSplat64.dll";
+/// Fallback CDN for the stock Echo VR `BugSplat64.dll` when the primary CDN is unreachable.
+pub const STOCK_BUGSPLAT_FALLBACK_URL: &str = "https://cdn2.readyatdusk.com/pc/base/BugSplat64.dll";
+/// Marker file in `_local/` recording that the one-time nEVR cleanup pass finished for this install.
+const NEVR_PURGED_MARKER: &str = ".nevr-purged";
+/// The launcher's choices, in the game's `_local`.
 pub const CHOICES: &str = "launcher-mods.json";
 /// The plugins the last update placed, by their checksums (in `_local`, [`note_shipped`]).
 pub const SHIPPED_NOTE: &str = "launcher-shipped.json";
 const PLUGINS: &str = "plugins";
 /// Where plugins log (beside the exe), each in a folder of its own.
 const PLUGIN_LOGS: &str = "plugin_logs";
-/// In `plugins/`, but nothing nEVR loads: EchoRelay's patch, which the update still ships
-/// (nEVR does what it did).
-const NOT_PLUGINS: [&str; 1] = ["dbgcore.dll"];
+/// In `plugins/`, but not a launcher-managed plugin.
+const NOT_PLUGINS: [&str; 2] = ["dbgcore.dll", NEVR_RUNTIME];
 const ASSETS: &str = "asset_patches/manifest.json";
 const ASSETS_OVERLAY: &str = "asset_patches/manifest.local.json";
 /// The plugin whose patches `asset_patches` lists.
 pub const ASSET_PLUGIN: &str = "NvrAssetPatches.dll";
 
-/// What sits in the loader's slot.
+/// Pure: whether `haystack` contains `needle`.
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Pure: whether `bytes` carries nEVR runtime markers. Used to purge existing nEVR files
+/// and refuse any update, rollback, or local DLL that attempts to introduce nEVR.
+pub fn is_nevr_binary(bytes: &[u8]) -> bool {
+    contains(bytes, b"[NEVR.BOOT]")
+        || contains(bytes, b"NEVR-BUILD ")
+        || contains(bytes, b"nevr_root_override")
+}
+
+/// One active plugin to mirror into `plugins-active/` for EchoLoader 2.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginLine {
+    pub file: String,
+    pub enabled: bool,
+    pub args: Map<String, Value>,
+}
+
+/// A custom Nakama server endpoint written into `_local/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backend {
+    pub socket_uri: String,
+    pub http_uri: String,
+    pub server_key: String,
+    pub discord_id: String,
+    pub password: String,
+}
+
+/// Pure: turns a server address (`host`, `host:port`, or `ws://...`/`wss://...`) and
+/// optional Nakama server key into the WebSocket URI.
+pub fn socket_uri(address: &str, key: &str) -> Option<String> {
+    let raw = address.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if raw.starts_with("ws://") || raw.starts_with("wss://") {
+        let mut uri = raw.to_string();
+        if !key.is_empty() && !uri.contains("token=") {
+            let sep = if uri.contains('?') { '&' } else { '?' };
+            uri.push(sep);
+            uri.push_str("token=");
+            uri.push_str(&url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>());
+        }
+        return Some(uri);
+    }
+    let host_port = if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("{raw}:7350")
+    };
+    let mut uri = format!("ws://{host_port}/ws?format=evr");
+    if !key.is_empty() {
+        uri.push_str("&token=");
+        uri.push_str(&url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>());
+    }
+    Some(uri)
+}
+
+/// Pure: derives the HTTP base URI (`http://host:port` or `https://host:port`) from a
+/// WebSocket URI.
+pub fn http_uri(ws: &str) -> Option<String> {
+    let parsed = url::Url::parse(ws).ok()?;
+    let scheme = match parsed.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// What sits in the loader's slot (`BugSplat64.dll`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Loader {
-    /// The game's own crash reporter (or nothing): no mods.
+    /// The game's own crash reporter (or nothing): EchoLoader 2 will be installed on start.
     #[default]
     None,
-    /// nEVR runtime, at this version (empty when it doesn't say).
-    Nevr { version: String },
-    /// nEVR's host (5.10 on) without the runtime it loads (`nevr-runtime.dll`): missing, or
-    /// of another version. The game stops at its start like this.
-    NevrIncomplete { version: String },
-    /// The launcher's EchoLoader, in nEVR's place while the live build plays on an
-    /// EchoRelay server (`relay::set_up_live`).
-    EchoRelay,
-    /// A DLL the launcher doesn't know.
+    /// EchoLoader 2 (`BugSplat64.dll`), loading active plugins from `plugins-active/`.
+    EchoLoader2,
+    /// A DLL the launcher doesn't know (or an untrusted loader).
     Unknown,
 }
 
 impl Loader {
-    /// Whether the launcher can change the mods: nEVR is there, or EchoLoader on an
-    /// EchoRelay server (its next start takes the mods that are on along).
+    /// Whether the launcher can manage mods for this version.
     pub fn editable(&self) -> bool {
-        matches!(self, Loader::Nevr { .. } | Loader::EchoRelay)
+        matches!(self, Loader::EchoLoader2 | Loader::None)
     }
 }
 
-/// Pure: what the slot's file (`slot`, its checksum `slot_sha`) is, with nEVR's runtime file
-/// beside it (`runtime`), which a nEVR host (5.10 on) needs.
-pub fn classify(slot: Option<&[u8]>, slot_sha: Option<&str>, runtime: Option<&[u8]>) -> Loader {
+/// Pure: what the slot's file (`slot`, its checksum `slot_sha`) is.
+pub fn classify(slot: Option<&[u8]>, slot_sha: Option<&str>) -> Loader {
     let Some(bytes) = slot else {
         return Loader::None;
     };
-    if nevr::is_nevr(bytes) {
-        let version = nevr::version_in(bytes).unwrap_or_default();
-        // The runtime of the same build: its whole identity (a development build's version
-        // isn't X.Y.Z), else its version.
-        let same = |r: &[u8]| match nevr::build_id(bytes) {
-            Some(id) => nevr::build_id(r).as_deref() == Some(&id),
-            None => nevr::version_in(r).as_deref() == Some(&version),
-        };
-        let whole = !nevr::is_host(bytes)
-            || runtime.is_some_and(|r| nevr::contains(r, nevr::MARKER) && same(r));
-        return if whole {
-            Loader::Nevr { version }
-        } else {
-            Loader::NevrIncomplete { version }
-        };
+    if is_nevr_binary(bytes) {
+        return Loader::Unknown;
     }
     if slot_sha.is_some_and(|s| s.eq_ignore_ascii_case(super::relay::LOADER_SHA256)) {
-        return Loader::EchoRelay;
+        return Loader::EchoLoader2;
     }
     if slot_sha.is_some_and(|s| s.eq_ignore_ascii_case(STOCK_SLOT_SHA256)) {
         Loader::None
     } else {
         Loader::Unknown
     }
-}
-
-/// Whether nEVR is in the slot of the game in `bin`, whole (from 5.10 on, with its runtime).
-pub fn nevr_in(bin: &Path) -> bool {
-    matches!(slot_facts(bin).0, Loader::Nevr { .. })
 }
 
 /// Whether the game in `bin` can load what's in its slot (`BugSplat64.dll`, which the game
@@ -130,21 +185,11 @@ pub fn slot_state(bin: &Path) -> SlotState {
     file_state(&bin.join(SLOT))
 }
 
-/// The first of the mod loader's files in `bin` the game can't load, and why: the slot, and
-/// from nEVR 5.8 on the runtime its host loads (from beside it, or a root host's from the
-/// folder's copy the launcher puts into nEVR's root).
+/// Whether `BugSplat64.dll` in `bin` is missing or blocked from being read.
 pub fn loader_problem(bin: &Path) -> Option<(&'static str, SlotState)> {
     match slot_state(bin) {
-        SlotState::Ok => {}
-        s => return Some((SLOT, s)),
-    }
-    let host = std::fs::read(bin.join(SLOT)).unwrap_or_default();
-    if !nevr::is_host(&host) {
-        return None;
-    }
-    match file_state(&nevr::runtime_path(bin)) {
         SlotState::Ok => None,
-        s => Some((nevr::RUNTIME, s)),
+        s => Some((SLOT, s)),
     }
 }
 
@@ -299,6 +344,22 @@ impl Overlay {
 
     pub fn set_enabled(&mut self, on: bool) {
         self.0.insert("enabled".into(), on.into());
+    }
+
+    /// Unverified local plugins (added from disk or dropped into `plugins/`) may load.
+    pub fn local_plugins(&self) -> bool {
+        self.0
+            .get("local_plugins")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_local_plugins(&mut self, on: bool) {
+        if on {
+            self.0.insert("local_plugins".into(), true.into());
+        } else {
+            self.0.remove("local_plugins");
+        }
     }
 
     /// The overrides of `file` (matched as the loader matches, ignoring case).
@@ -505,6 +566,9 @@ impl Overlay {
         if self.0.get("enabled").and_then(Value::as_bool) == Some(true) {
             self.0.remove("enabled");
         }
+        if self.0.get("local_plugins").and_then(Value::as_bool) == Some(false) {
+            self.0.remove("local_plugins");
+        }
         let Some(all) = self.0.get_mut("overrides").and_then(Value::as_object_mut) else {
             return;
         };
@@ -651,7 +715,34 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     })
 }
 
-pub use super::nevr::{PluginStatus, Status};
+/// What the loader (or a plugin's own log, such as NvrContentOverlay) reported about a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginStatus {
+    pub file: String,
+    pub name: String,
+    pub version: String,
+    pub error: String,
+}
+
+impl PluginStatus {
+    pub fn loaded(&self) -> bool {
+        self.error.is_empty()
+    }
+}
+
+/// Per-plugin status snapshot for a version.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Status {
+    pub plugins: Vec<PluginStatus>,
+}
+
+impl Status {
+    pub fn of(&self, file: &str) -> Option<&PluginStatus> {
+        self.plugins
+            .iter()
+            .find(|p| p.file.eq_ignore_ascii_case(file))
+    }
+}
 
 // ---- asset patches ----
 
@@ -769,11 +860,6 @@ pub enum Source {
     Local,
 }
 
-/// The loader config's switch for plugins that aren't verified (see [`Plugin::verified`]):
-/// `x-local-plugins: true` at the top of `_local/config.yaml` (nEVR leaves `x-` keys to
-/// others; the launcher keeps it when it writes the file).
-pub const LOCAL_PLUGINS_KEY: &str = "x-local-plugins";
-
 /// A plugin as the Mods page shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plugin {
@@ -784,7 +870,7 @@ pub struct Plugin {
     /// Its own version, from the last start.
     pub version: String,
     pub source: Source,
-    /// nEVR loads it (turned on).
+    /// EchoLoader loads it (turned on).
     pub enabled: bool,
     /// The launcher added it (from the catalogue or from disk).
     pub added: bool,
@@ -852,19 +938,14 @@ pub struct ModView {
     /// Mods on (the overlay's "start without mods" is off).
     pub enabled: bool,
     pub plugins: Vec<Plugin>,
-    /// The last start, if nEVR ever started.
-    pub status: Option<Status>,
-    /// A `dbgcore.dll` beside the exe: nEVR won't start with it.
-    pub stray_dbgcore: bool,
     /// Asset patches on at all, and each.
     pub assets_enabled: bool,
     pub asset_patches: Vec<AssetPatch>,
-    /// Unverified plugins load ([`LOCAL_PLUGINS_KEY`] in the loader's config).
+    /// Unverified plugins load (`local_plugins` in `launcher-mods.json`).
     pub local_plugins: bool,
     /// The packs the launcher installed ([`super::packs`]).
     pub packs: Vec<PackView>,
-    /// The loader in the slot loads plugins early (EchoLoader always does, nEVR from its
-    /// early load pass on): content packs work.
+    /// EchoLoader 2 always loads plugins early so content packs work.
     pub loads_early: bool,
     /// The game data the pack that is on needs as it shipped isn't (an older installer
     /// repacked it): the pack stays off until the game files are repaired.
@@ -873,6 +954,10 @@ pub struct ModView {
     pub left_out: BTreeMap<String, String>,
     /// Files set aside because they were blocked: file → what.
     pub quarantined: BTreeMap<String, Quarantined>,
+    /// EVR-Runtime in this version (`None`: not the live PC build).
+    pub runtime: Option<super::evr_runtime::Status>,
+    /// EVR-Runtime's local plugins (`plugins/local/`), loaded in its dev mode.
+    pub runtime_local: Vec<super::evr_runtime::LocalPlugin>,
 }
 
 /// An installed pack, as the Mods page shows it.
@@ -883,21 +968,28 @@ pub struct PackView {
     pub present: bool,
 }
 
-/// The folder its plugins are in.
+/// Where the launcher stores its notes for `v` (`_local/` inside the game folder).
+pub fn notes_dir(v: &InstalledVersion) -> PathBuf {
+    Path::new(&v.root).join(paths::ARENA_DIR).join("_local")
+}
+
+/// Where the launcher stores its notes for the game whose bin folder is `bin`.
+pub fn notes_for_bin(bin: &Path) -> PathBuf {
+    bin.parent()
+        .and_then(Path::parent)
+        .map(|g| g.join("_local"))
+        .unwrap_or_else(|| bin.to_path_buf())
+}
+
+/// The folder its plugins are in (`bin/win10/plugins`).
 pub fn plugins_dir(v: &InstalledVersion) -> PathBuf {
     plugins_in(&v.bin_dir())
 }
 
-/// The plugins folder of the game whose `bin/win10` is `bin`: on the new layout (nEVR 6.0 on)
-/// the one in its folder in the launcher's ([`super::home`]), which goes into nEVR's root before
-/// each start ([`super::nevr_root::plugins_into`]); else beside the exe, where an older nEVR
-/// loads them. For anything else (nEVR's root, a server's copy of the game) the one in it.
-/// Every place that reads or writes it goes through here (a test keeps it so): where the
-/// plugins are is one line.
+/// The plugins folder of the game whose `bin/win10` is `bin`.
+/// Every place that reads or writes it goes through here.
 pub fn plugins_in(bin: &Path) -> PathBuf {
-    super::home::of_bin(bin)
-        .map(|h| super::home::plugins_in_home(&h))
-        .unwrap_or_else(|| bin.join(PLUGINS))
+    bin.join(PLUGINS)
 }
 
 /// The folder its plugins log to (each in a folder of its own).
@@ -905,16 +997,13 @@ pub fn log_dir(bin: &Path) -> PathBuf {
     bin.join(PLUGIN_LOGS)
 }
 
-/// Where `v`'s Mods page choices are (`launcher-mods.json`, in its folder in the launcher's,
-/// on the old layout in `_local`).
+/// Where `v`'s Mods page choices are (`_local/launcher-mods.json`).
 pub fn choices_path(v: &InstalledVersion) -> PathBuf {
-    nevr::notes_dir(v).join(CHOICES)
+    notes_dir(v).join(CHOICES)
 }
 
 /// Notes the plugins in update `adds` (manifest paths `plugins/<file>`, relative to `bin`)
-/// with their checksums, with the launcher's notes on the game in `bin`
-/// ([`super::home::notes_for_bin`]): a plugin the update shipped is verified by its checksum
-/// from then on, not its name.
+/// with their checksums, in `_local/launcher-shipped.json`.
 pub fn note_shipped<'a>(bin: &Path, adds: impl Iterator<Item = &'a crate::core::manifest::Entry>) {
     let shipped: std::collections::BTreeMap<String, String> = adds
         .filter_map(|e| {
@@ -927,7 +1016,7 @@ pub fn note_shipped<'a>(bin: &Path, adds: impl Iterator<Item = &'a crate::core::
             })?
         })
         .collect();
-    let dir = super::home::notes_for_bin(bin);
+    let dir = notes_for_bin(bin);
     let _ = std::fs::create_dir_all(&dir);
     match serde_json::to_string_pretty(&shipped) {
         Ok(t) => {
@@ -939,16 +1028,14 @@ pub fn note_shipped<'a>(bin: &Path, adds: impl Iterator<Item = &'a crate::core::
     }
 }
 
-/// Forgets what [`note_shipped`] noted for `bin` (going back put other files there): its
-/// plugins are verified by their names again until the next update.
+/// Forgets what [`note_shipped`] noted for `bin`.
 pub fn forget_shipped(bin: &Path) {
-    let _ = std::fs::remove_file(super::home::notes_for_bin(bin).join(SHIPPED_NOTE));
+    let _ = std::fs::remove_file(notes_for_bin(bin).join(SHIPPED_NOTE));
 }
 
-/// The plugins the last update placed in `v` (lower-case file → sha256), if it noted them
-/// (versions updated before 0.12.4 didn't).
+/// The plugins the last update placed in `v` (lower-case file → sha256), if it noted them.
 fn shipped_note(v: &InstalledVersion) -> Option<std::collections::BTreeMap<String, String>> {
-    let t = std::fs::read_to_string(nevr::notes_dir(v).join(SHIPPED_NOTE)).ok()?;
+    let t = std::fs::read_to_string(notes_dir(v).join(SHIPPED_NOTE)).ok()?;
     serde_json::from_str(&t).ok()
 }
 
@@ -965,7 +1052,6 @@ fn shipped_still_verified(
         return true;
     }
     let Some(noted) = noted else {
-        // Nothing noted (an update before 0.12.4): by its name, as before.
         return true;
     };
     noted
@@ -975,9 +1061,7 @@ fn shipped_still_verified(
         .any(|want| want.eq_ignore_ascii_case(have))
 }
 
-/// What the launcher put into `v` for mods, to take out when it lets go of `v`: the
-/// plugins it added (that are still its own), its choices file, and the `config.yaml` it
-/// writes for nEVR.
+/// What the launcher put into `v` for mods, to take out when it lets go of `v`.
 pub fn launcher_files(v: &InstalledVersion) -> Vec<PathBuf> {
     let overlay = Overlay::read(&choices_path(v));
     let mut out: Vec<PathBuf> = overlay
@@ -989,9 +1073,8 @@ pub fn launcher_files(v: &InstalledVersion) -> Vec<PathBuf> {
     for pack in overlay.packs() {
         out.extend(pack.settings.iter().map(|s| plugins_dir(v).join(s)));
     }
-    out.push(nevr::notes_dir(v).join(SHIPPED_NOTE));
+    out.push(notes_dir(v).join(SHIPPED_NOTE));
     out.push(choices_path(v));
-    out.push(nevr::notes_dir(v).join(nevr::CONFIG));
     out
 }
 
@@ -1012,67 +1095,20 @@ fn plugin_files(v: &InstalledVersion) -> Vec<String> {
         .collect()
 }
 
-/// What the DLL in `bin`'s slot is, and whether its nEVR has the early load pass. The
-/// Mods page reads its version every few seconds: the DLL is read and hashed again only
-/// when its size or time changed.
-pub fn slot_facts(bin: &Path) -> (Loader, bool) {
-    let f = facts(bin);
-    (f.0, f.1)
-}
-
-/// Whether the nEVR in `bin`'s slot keeps its sign-in in nEVR's root (5.13 on), where it
-/// wins over `_local`'s ([`nevr::reads_root_login`]).
-pub fn reads_root_login(bin: &Path) -> bool {
-    facts(bin).2
-}
-
-/// Whether the nEVR in `bin`'s slot reads `config.yaml` only from nEVR's root, or the file
-/// `-config-file` names (nevr-runtime #1255 on: [`nevr::reads_root_config`]).
-pub fn reads_root_config(bin: &Path) -> bool {
-    facts(bin).3
-}
-
-/// Whether the runtime of the nEVR in `bin`'s slot updates itself (6.17.0 on:
-/// [`nevr::updates_itself`]).
-pub fn updates_itself(bin: &Path) -> bool {
-    facts(bin).4
-}
-
-/// Whether the runtime of the nEVR in `bin`'s slot takes `config.yaml`'s `update` section
-/// (6.18.0 on: [`nevr::takes_update_section`]).
-pub fn takes_update_section(bin: &Path) -> bool {
-    facts(bin).5
-}
-
-/// [`slot_facts`], [`reads_root_login`], [`reads_root_config`], [`updates_itself`] and
-/// [`takes_update_section`].
-fn facts(bin: &Path) -> (Loader, bool, bool, bool, bool, bool) {
+/// What the DLL in `bin`'s slot is. Cached by file size and mtime.
+pub fn slot_loader(bin: &Path) -> Loader {
     type Stamp = Option<(u64, std::time::SystemTime)>;
-    type Seen = (Stamp, [Stamp; 2], Loader, [bool; 5]);
-    static SEEN: std::sync::Mutex<BTreeMap<PathBuf, Seen>> = std::sync::Mutex::new(BTreeMap::new());
+    static SEEN: std::sync::Mutex<BTreeMap<PathBuf, (Stamp, Loader)>> =
+        std::sync::Mutex::new(BTreeMap::new());
     let path = bin.join(SLOT);
-    let stamp_of = |p: &Path| {
-        std::fs::metadata(p)
-            .ok()
-            .and_then(|m| Some((m.len(), m.modified().ok()?)))
-    };
-    // The runtime is beside the host, or (a root host's) in the folder's copy for the root.
-    let runtime_stamp = [bin.join(nevr::RUNTIME), nevr::root_copy(bin)].map(|r| stamp_of(&r));
-    let stamp = stamp_of(&path);
+    let stamp = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
     if stamp.is_some() {
         let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((s, rs, loader, [early, root_login, root_config, itself, section])) =
-            seen.get(&path)
-        {
-            if (*s, *rs) == (stamp, runtime_stamp) {
-                return (
-                    loader.clone(),
-                    *early,
-                    *root_login,
-                    *root_config,
-                    *itself,
-                    *section,
-                );
+        if let Some((s, loader)) = seen.get(&path) {
+            if *s == stamp {
+                return loader.clone();
             }
         }
     }
@@ -1080,69 +1116,250 @@ fn facts(bin: &Path) -> (Loader, bool, bool, bool, bool, bool) {
     let sha = slot
         .as_ref()
         .and_then(|b| download::sha256_reader(&mut b.as_slice()).ok());
-    // A host's runtime holds what the single DLL held (the early load pass among it).
-    let runtime = slot
-        .as_deref()
-        .filter(|b| nevr::is_host(b))
-        .and_then(|_| std::fs::read(nevr::runtime_path(bin)).ok());
-    let loader = classify(slot.as_deref(), sha.as_deref(), runtime.as_deref());
-    let early = runtime
-        .as_deref()
-        .or(slot.as_deref())
-        .is_some_and(packs::loads_early);
-    let root_login = runtime.as_deref().is_some_and(nevr::reads_root_login);
-    let root_config = runtime.as_deref().is_some_and(nevr::reads_root_config);
-    let itself = runtime.as_deref().is_some_and(nevr::updates_itself);
-    let section = runtime.as_deref().is_some_and(nevr::takes_update_section);
+    let loader = classify(slot.as_deref(), sha.as_deref());
     if stamp.is_some() {
-        SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            path,
-            (
-                stamp,
-                runtime_stamp,
-                loader.clone(),
-                [early, root_login, root_config, itself, section],
-            ),
-        );
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, (stamp, loader.clone()));
     }
-    (loader, early, root_login, root_config, itself, section)
+    loader
+}
+
+/// Removes leftover nEVR files from `v` (and rescues any non-nEVR plugins/choices from an
+/// older `<data>/nevr/<id>/` folder back into `v`), restoring any `_local/config.json`
+/// that nEVR previously renamed aside.
+pub fn purge_nevr(v: &InstalledVersion) {
+    let bin = v.bin_dir();
+    let local = notes_dir(v);
+    // Rescue non-nEVR plugins and launcher notes from old `<data>/nevr/<id>` layout before deleting it.
+    if !cfg!(test) {
+        let old_home = paths::data_dir().join("nevr").join(&v.id);
+        if old_home.is_dir() {
+            let old_plugins = plugins_in(&old_home);
+            let dst_plugins = plugins_dir(v);
+            if old_plugins.is_dir() {
+                let _ = std::fs::create_dir_all(&dst_plugins);
+                if let Ok(entries) = std::fs::read_dir(&old_plugins) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.eq_ignore_ascii_case(NEVR_RUNTIME) {
+                            continue;
+                        }
+                        if name.to_ascii_lowercase().ends_with(".dll")
+                            && std::fs::read(&p).is_ok_and(|b| is_nevr_binary(&b))
+                        {
+                            continue;
+                        }
+                        let dst = dst_plugins.join(&name);
+                        if !dst.exists() {
+                            let _ = std::fs::rename(&p, &dst)
+                                .or_else(|_| std::fs::copy(&p, &dst).map(|_| ()));
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::create_dir_all(&local);
+            for note in [CHOICES, SHIPPED_NOTE, "launcher-left-out.json"] {
+                let src = old_home.join(note);
+                let dst = local.join(note);
+                if src.is_file() && !dst.exists() {
+                    let _ = std::fs::rename(&src, &dst)
+                        .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()));
+                }
+            }
+            for sub in ["previous-mods", QUARANTINE] {
+                let src = old_home.join(sub);
+                let dst = local.join(sub);
+                if src.is_dir() && !dst.exists() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&old_home);
+        }
+    }
+
+    // Remove nEVR binaries from bin/win10.
+    let slot = bin.join(SLOT);
+    if std::fs::read(&slot).is_ok_and(|b| is_nevr_binary(&b)) && std::fs::remove_file(&slot).is_ok()
+    {
+        tracing::info!("{}: removed nEVR {}", v.id, slot.display());
+    }
+    for name in [NEVR_RUNTIME, "BugSplat64.nevr.dll"] {
+        let p = bin.join(name);
+        if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&bin) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("nevr-runtime.dll.legacy-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let nevr_root = bin.join("nevr-root");
+    if nevr_root.is_dir() {
+        let _ = std::fs::remove_dir_all(&nevr_root);
+    }
+
+    // Clean nEVR config/credentials in _local and restore player's config.json if set aside for nEVR.
+    if local.is_dir() {
+        for cred in [".credentials.json", ".credentials.json.aside"] {
+            let p = local.join(cred);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        let yaml = local.join("config.yaml");
+        if yaml.is_file() {
+            let _ = std::fs::remove_file(&yaml);
+        }
+        let config = local.join("config.json");
+        if !config.exists() {
+            for aside in ["config.json.old", "config.json.pre-nevr"] {
+                let old = local.join(aside);
+                if old.is_file() {
+                    if std::fs::rename(&old, &config).is_ok() {
+                        tracing::info!("{}: restored _local/config.json from {aside}", v.id);
+                    }
+                    break;
+                }
+            }
+        }
+        // Drop any previous-update backup that would restore nEVR.
+        let prev = local.join("previous-update");
+        let prev_files = prev.join("files");
+        let has_nevr_backup = prev_files.join(NEVR_RUNTIME).is_file()
+            || prev_files.join("nevr-root").is_dir()
+            || std::fs::read(prev_files.join(SLOT)).is_ok_and(|b| is_nevr_binary(&b));
+        if has_nevr_backup {
+            let _ = std::fs::remove_dir_all(&prev);
+        }
+    }
+}
+
+/// Runs [`purge_nevr`] once for `v` if it has not already run, recording a marker in `_local/`
+/// so the cleanup stays a single pass rather than an active removal loop. Returns `true` if
+/// the pass ran.
+pub fn purge_nevr_once(v: &InstalledVersion) -> bool {
+    let marker = notes_dir(v).join(NEVR_PURGED_MARKER);
+    if marker.is_file() {
+        return false;
+    }
+    purge_nevr(v);
+    let local = notes_dir(v);
+    if std::fs::create_dir_all(&local).is_ok() {
+        let _ = std::fs::write(&marker, "done\n");
+    }
+    true
+}
+
+/// One-time startup cleanup across every installed version, launcher nEVR caches, and
+/// launcher-owned files in the OS nEVR root folder. Does nothing once `state.nevr_purged`
+/// is set.
+pub fn purge_nevr_all_once(state: &mut LauncherState) {
+    if state.nevr_purged {
+        return;
+    }
+    purge_nevr_all(state);
+    state.nevr_purged = true;
+    if !cfg!(test) {
+        if let Err(e) = state.save() {
+            tracing::warn!("nevr cleanup state not saved: {e:#}");
+        }
+    }
+}
+
+/// Startup cleanup across every installed version, launcher nEVR caches, and launcher-owned
+/// files in the OS nEVR root folder.
+pub fn purge_nevr_all(state: &LauncherState) {
+    for v in &state.versions {
+        purge_nevr_once(v);
+    }
+    if cfg!(test) {
+        return;
+    }
+    let data = paths::data_dir();
+    for dir in ["nevr-releases", "nevr"] {
+        let p = data.join(dir);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+    // Remove launcher-placed runtime/config from the OS nEVR root folder.
+    let os_nevr_root = dirs::data_local_dir().map(|d| d.join("nevr").join("echovr"));
+    if let Some(root) = os_nevr_root.filter(|p| p.is_dir()) {
+        for f in [
+            NEVR_RUNTIME,
+            "nevr-root.json",
+            "config.yaml",
+            ".credentials.json",
+        ] {
+            let p = root.join(f);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        let install_rec = root.join("nevr-install.json");
+        if std::fs::read_to_string(&install_rec)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v.get("owner").and_then(Value::as_str) == Some("launcher"))
+        {
+            let _ = std::fs::remove_file(&install_rec);
+        }
+        let _ = std::fs::remove_dir(&root);
+    }
 }
 
 /// Reads `v`'s mods (file I/O: on a worker).
 pub fn read(v: &InstalledVersion) -> ModView {
     let bin = v.bin_dir();
-    let (loader, _) = slot_facts(&bin);
+    let loader = slot_loader(&bin);
     let overlay = Overlay::read(&choices_path(v));
     let catalog = ModCatalog::cached();
-    let status = nevr::log_dir().and_then(|d| Status::read(&d));
     let files = plugin_files(v);
-    let read = |p: &str| std::fs::read_to_string(bin.join(p)).unwrap_or_default();
-    let (assets_enabled, asset_patches) = asset_patches(&read(ASSETS), &read(ASSETS_OVERLAY));
+    let read_file = |p: &str| std::fs::read_to_string(bin.join(p)).unwrap_or_default();
+    let (assets_enabled, asset_patches) =
+        asset_patches(&read_file(ASSETS), &read_file(ASSETS_OVERLAY));
     let dir = plugins_dir(v);
-    let mut plugins = plugins(&overlay, &files, status.as_ref(), &catalog);
+    let runtime_local = super::evr_runtime::local_plugins(&bin);
+    let mut plugins = plugins(&overlay, &files, None, &catalog);
+    // One moved into EVR-Runtime's local plugins shows there, not as a missing one here.
+    plugins.retain(|p| {
+        p.present
+            || !runtime_local
+                .iter()
+                .any(|l| l.file.eq_ignore_ascii_case(&p.file))
+    });
     for p in plugins.iter_mut().filter(|p| p.present) {
         p.settings = plugin_settings::read(&dir, p, catalog.entry_for(&p.file));
     }
-    // The overlay failing says why in its own log, not in nEVR's.
     if let Some(why) = packs::overlay_refusal(&bin) {
-        let overlay_failed = plugins.iter_mut().find(|p| {
-            p.file.eq_ignore_ascii_case(packs::OVERLAY_PLUGIN)
-                && p.status.as_ref().is_some_and(|s| !s.loaded())
-        });
-        if let Some(s) = overlay_failed.and_then(|p| p.status.as_mut()) {
-            s.error = why;
+        if let Some(p) = plugins
+            .iter_mut()
+            .find(|p| p.file.eq_ignore_ascii_case(packs::OVERLAY_PLUGIN))
+        {
+            p.status = Some(PluginStatus {
+                file: p.file.clone(),
+                name: p.name.clone(),
+                version: p.version.clone(),
+                error: why,
+            });
         }
     }
-    let loads_early = loader == Loader::EchoRelay || packs::nevr_loads_early(&bin);
     ModView {
         enabled: overlay.enabled(),
         plugins,
         loader,
-        status,
-        stray_dbgcore: nevr::stray_dbgcore(&bin),
         assets_enabled,
         asset_patches,
-        local_plugins: nevr::local_plugins(v),
+        local_plugins: overlay.local_plugins(),
         packs: overlay
             .packs()
             .into_iter()
@@ -1151,7 +1368,7 @@ pub fn read(v: &InstalledVersion) -> ModView {
                 record,
             })
             .collect(),
-        loads_early,
+        loads_early: true,
         repacked: overlay
             .packs()
             .iter()
@@ -1159,6 +1376,9 @@ pub fn read(v: &InstalledVersion) -> ModView {
             .is_some_and(|p| packs::changed_data(&bin, &p.content).is_some()),
         left_out: left_out(v),
         quarantined: overlay.quarantined(),
+        runtime: (v.publisher_lock.is_none() && bin.ends_with("win10"))
+            .then(|| super::evr_runtime::status(&bin)),
+        runtime_local,
     }
 }
 
@@ -1320,37 +1540,101 @@ fn plugin(
 /// What a start's preparation moved out of the player's way, for the window to say once.
 static NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Notes that the player's `what` was kept as `old`, and what applies instead (said once per
-/// file and run of the launcher).
-fn notice(old: &Path, what: &str, instead: &str) {
-    static SAID: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
-    let dir = old.parent().unwrap_or(old).to_path_buf();
-    if !SAID
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(dir.join(what))
-    {
-        return;
-    }
-    let name = old
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    NOTICES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(format!("Your own {what} is kept as {name}: {instead}"));
-}
-
-/// The notices since the last call (see [`notice`]).
+/// The notices since the last call.
 pub fn take_notices() -> Vec<String> {
     std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Before starting `v` with nEVR in its slot: takes out a `dbgcore.dll` beside the exe
-/// (the old loader's place, which nEVR won't start beside), keeps the game's own
-/// `_local/config.json` as `config.json.old` (nEVR's built-in one, with friends and
-/// parties, applies) and writes `config.yaml`. Without nEVR there is nothing to do.
+/// Downloads the stock `BugSplat64.dll` into `bin` from [`STOCK_BUGSPLAT_PRIMARY_URL`],
+/// falling back to [`STOCK_BUGSPLAT_FALLBACK_URL`] when the primary CDN is unreachable.
+/// Skips downloading if `bin/BugSplat64.dll` already matches the stock checksum.
+pub fn ensure_stock_bugsplat(
+    bin: &Path,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(Step),
+) -> Result<()> {
+    if download::sha256_matches(&bin.join(SLOT), STOCK_SLOT_SHA256) {
+        return Ok(());
+    }
+    on(Step::Status("Downloading stock BugSplat64.dll...".into()));
+    download_stock_bugsplat_from(
+        &[STOCK_BUGSPLAT_PRIMARY_URL, STOCK_BUGSPLAT_FALLBACK_URL],
+        bin,
+        cancel,
+    )
+}
+
+/// Downloads stock `BugSplat64.dll` from the first reachable URL in `urls` and writes it
+/// into `bin/BugSplat64.dll`.
+pub(crate) fn download_stock_bugsplat_from(
+    urls: &[&str],
+    bin: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    if !bin.is_dir() {
+        bail!("Couldn't find the game's folder {}.", bin.display());
+    }
+    let dest = bin.join(SLOT);
+    let tmp = bin.join(format!(".{SLOT}.{}.download", std::process::id()));
+    let mut last_err = None;
+    for &url in urls {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(crate::core::http::Cancelled.into());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        match crate::core::http::download_to(url, &tmp, Some(cancel)) {
+            Ok(()) => {
+                let bytes = match std::fs::read(&tmp) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        last_err = Some(anyhow::Error::new(e).context(format!("read {url}")));
+                        continue;
+                    }
+                };
+                if !bytes.starts_with(b"MZ") || is_nevr_binary(&bytes) {
+                    let _ = std::fs::remove_file(&tmp);
+                    tracing::warn!("stock {SLOT} from {url} is invalid; trying fallback");
+                    last_err = Some(anyhow::anyhow!(
+                        "Downloaded {SLOT} from {url} is not a valid stock DLL"
+                    ));
+                    continue;
+                }
+                if let Err(e) =
+                    std::fs::rename(&tmp, &dest).or_else(|_| std::fs::write(&dest, &bytes))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "Couldn't write {}. Please close Echo VR and try again.",
+                        dest.display()
+                    )));
+                }
+                let _ = std::fs::remove_file(&tmp);
+                tracing::info!("stock {SLOT} downloaded from {url} into {}", bin.display());
+                return Ok(());
+            }
+            Err(e) if crate::core::http::is_cancelled(&e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!("stock {SLOT} download from {url} failed: {e:#}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("No CDN URL configured for stock {SLOT}"))
+        .context(format!("Couldn't download stock {SLOT}")))
+}
+
+/// Before starting `v`: puts EchoXR Hands' plugin into `plugins/` (or removes it), ensures
+/// required catalogue mods are installed, applies any rollback blocks, and syncs active
+/// plugins into `plugins-active/` for EchoLoader 2.
 pub fn before_start(
     v: &InstalledVersion,
     hands: bool,
@@ -1358,39 +1642,7 @@ pub fn before_start(
     holds: &BTreeMap<String, String>,
 ) -> Result<()> {
     let bin = v.bin_dir();
-    // After playing on an EchoRelay server: nEVR back in its place first.
-    if super::relay::leave_live(v)? {
-        tracing::info!("{}: nEVR is back in its place (EchoRelay before)", v.id);
-    }
-    if !nevr_in(&bin) {
-        // Without nEVR the game needs its config again (Verify put the stock DLL back).
-        if nevr::restore_game_config(v)? {
-            tracing::info!("no nEVR: the _local/config.json set aside for it is back");
-        }
-        return Ok(());
-    }
-    if let Some(path) = nevr::stray_dbgcore_path(&bin) {
-        std::fs::remove_file(&path).with_context(|| {
-            format!(
-                "Couldn't remove {}, which nEVR won't start beside",
-                path.display()
-            )
-        })?;
-        tracing::info!("removed {} (nEVR won't start beside it)", path.display());
-    }
-    for old in nevr::arrange_game_config(v)? {
-        tracing::info!(
-            "{}: the game's own config.json is kept as {}: nEVR's built-in one applies",
-            v.id,
-            old.display()
-        );
-        notice(
-            &old,
-            "config.json",
-            "nEVR's built-in one, with friends and parties, applies now",
-        );
-    }
-    // EchoXR Hands' plugin in plugins/ for this start, or out of it; nEVR's list follows.
+    // EchoXR Hands' plugin in plugins/ for this start, or out of it; EchoLoader's list follows.
     if let Err(e) = crate::core::echoxr_hands::apply(&bin, hands) {
         tracing::warn!("hand tracking: {e:#}");
     }
@@ -1573,32 +1825,26 @@ fn apply_blocks_with(
 }
 
 /// Whether catalogue entry `m` can go into `v` without asking the player (`plugins`: what
-/// `v` has): no block covers it, its nEVR range fits, every mod it needs is there and on in a
-/// version it takes, and it conflicts with no mod that's on. `Some(why)` otherwise: the Mods
-/// page asks (Get, Update), and the update check and Play's update leave it to that.
+/// `v` has): no block covers it, every mod it needs is there and on in a version it takes,
+/// and it conflicts with no mod that's on. `Some(why)` otherwise: the Mods page asks
+/// (Get, Update), and the update check and Play's update leave it to that.
 pub fn needs_ok(
-    v: &InstalledVersion,
+    _v: &InstalledVersion,
     plugins: &[Plugin],
     m: &ModEntry,
     rollback: &super::goback::Rollback,
 ) -> Option<String> {
-    needs_ok_with(nevr_version(v).as_deref(), plugins, m, rollback)
+    needs_ok_with(plugins, m, rollback)
 }
 
-/// Pure: [`needs_ok`] with `v`'s nEVR version (`None`: not known).
+/// Pure: [`needs_ok`] without filesystem access.
 fn needs_ok_with(
-    nevr: Option<&str>,
     plugins: &[Plugin],
     m: &ModEntry,
     rollback: &super::goback::Rollback,
 ) -> Option<String> {
     if rollback.blocks_entry(m).is_some() {
         return Some(format!("{} {} is blocked", m.name, m.version));
-    }
-    if let (Some(range), Some(have)) = (m.requires.nevr.as_deref(), nevr) {
-        if !crate::core::semver::in_range(have, range, true) {
-            return Some(format!("{} {} needs nEVR {range}", m.name, m.version));
-        }
     }
     let on = |id: &str| {
         plugins.iter().find_map(|p| match &p.source {
@@ -1637,12 +1883,6 @@ pub fn dependents(v: &InstalledVersion, id: &str) -> Vec<String> {
         })
         .map(|a| if a.name.is_empty() { a.file } else { a.name })
         .collect()
-}
-
-/// The nEVR version in `v`'s slot, if it says (`None`: another loader, or it can't be read).
-pub fn nevr_version(v: &InstalledVersion) -> Option<String> {
-    let bytes = std::fs::read(v.bin_dir().join(SLOT)).ok()?;
-    nevr::version_in(&bytes)
 }
 
 /// The overlay's key for [`Runs`].
@@ -1829,37 +2069,33 @@ pub fn ensure_required(
     Ok(())
 }
 
-/// Before a start: writes `v`'s `config.yaml` from its plugins and the launcher's
-/// choices. With mods off only the required plugins are listed (NvrAssetPatches then
-/// loads only its required patches). A plugin the launcher added whose file no longer
-/// matches the checksum it noted is left out.
+/// Before a start: mirrors active plugins from `plugins/` into `plugins-active/` and
+/// writes `echoloader.local.json` for EchoLoader 2, plus `_local/config.json` when a
+/// pack or launcher plugin points at a custom Nakama server. With mods off only the
+/// required plugins are mirrored (NvrAssetPatches then loads only its required patches).
+/// A plugin the launcher added whose file no longer matches the checksum it noted is
+/// left out.
 pub fn prepare(v: &InstalledVersion, servers: &Servers) -> Result<()> {
     let overlay = Overlay::read(&choices_path(v));
     let catalog = ModCatalog::cached();
-    let local = nevr::local_plugins(v);
+    let local = overlay.local_plugins();
     let rollback = super::goback::Rollback::cached();
     let served = if overlay.enabled() {
-        served_pack(v, &overlay, false, &rollback)
+        served_pack(v, &overlay, &rollback)
     } else {
         None
     };
     // A pack that plays on a server of its own: that server, with its account, for this
-    // start; else the server a launcher plugin set. The game's EchoVRCE sign-in waits
-    // meanwhile (nEVR would try it first).
+    // start; else the server a launcher plugin set.
     let backend = served
         .as_ref()
         .and_then(|p| servers.packs.get(&p.id))
         .and_then(backend_of)
         .or_else(|| servers.game.as_ref().and_then(backend_of));
-    if backend.is_some() {
-        if nevr::login_aside(v)? {
-            tracing::info!(
-                "{}: plays on another server than EchoVRCE: the EchoVRCE sign-in waits",
-                v.id
-            );
-        }
-    } else if nevr::login_back(v)? {
-        tracing::info!("{}: plays on EchoVRCE again: its sign-in is back", v.id);
+    if let Some(backend) = &backend {
+        super::relay::write_nakama_config(v, backend)?;
+    } else {
+        super::relay::leave_custom_config(v)?;
     }
     let (lines, left) = config_lines(v, &overlay, &catalog, local, served.as_ref(), &rollback);
     if let Err(e) = write_json(
@@ -1868,59 +2104,47 @@ pub fn prepare(v: &InstalledVersion, servers: &Servers) -> Result<()> {
     ) {
         tracing::warn!("why plugins were left out not kept: {e:#}");
     }
-    // The player's config.yaml keeps what they set: only the plugins and the server change.
-    for old in nevr::write_config(v, &lines, backend.as_ref())? {
-        tracing::info!(
-            "{}: your own config.yaml (kept as {} by an older launcher) is back, with the launcher's plugins set in it",
-            v.id,
-            old.display()
-        );
-    }
-    Ok(())
+    super::relay::sync_live_mods(v, &lines, false)
 }
 
-/// The plugins a game server in `v` loads, as the Mods page has them on for a start (a
-/// content pack's overlay early, with nEVR's early pass), and whether local plugins may
-/// load: the list [`prepare`] gives nEVR, for a server's own `config.yaml`.
-pub fn server_plugins(v: &InstalledVersion) -> (Vec<PluginLine>, bool) {
-    let overlay = Overlay::read(&choices_path(v));
-    let rollback = super::goback::Rollback::cached();
-    let served = if overlay.enabled() {
-        served_pack(v, &overlay, false, &rollback)
-    } else {
-        None
-    };
-    let local = nevr::local_plugins(v);
-    let (lines, _) = config_lines(
-        v,
-        &overlay,
-        &ModCatalog::cached(),
-        local,
-        served.as_ref(),
-        &rollback,
-    );
-    (lines, local)
-}
-
-/// Before starting the live build `v` on an EchoRelay server, where EchoLoader stands in
-/// for nEVR: EchoXR Hands' plugin in `plugins/` or out of it (as [`before_start`] does),
-/// then the mods that are on beside EchoRelay's patch.
-pub fn before_echorelay_start(v: &InstalledVersion, hands: bool) -> Result<()> {
+/// Before starting the live build `v` on an EchoRelay server: applies EchoXR Hands,
+/// installs required mods, applies rollback blocks, and syncs active mods into
+/// `plugins-active/` alongside EchoRelay's patch.
+pub fn before_echorelay_start(
+    v: &InstalledVersion,
+    hands: bool,
+    holds: &BTreeMap<String, String>,
+) -> Result<()> {
     if let Err(e) = crate::core::echoxr_hands::apply(&v.bin_dir(), hands) {
         tracing::warn!("hand tracking: {e:#}");
     }
-    super::relay::sync_live_mods(v, &echorelay_plugins(v))
+    if let Err(e) = ensure_required(v, &ModCatalog::cached(), holds) {
+        tracing::warn!("required mods: {e:#}");
+    }
+    let rollback = if cfg!(test) {
+        super::goback::Rollback::cached()
+    } else {
+        super::goback::Rollback::load()
+    };
+    apply_blocks(v, &rollback);
+    let (lines, left) = echorelay_plugins(v, &rollback);
+    if let Err(e) = write_json(
+        &left_out_path(v),
+        &serde_json::to_value(&left).unwrap_or_default(),
+    ) {
+        tracing::warn!("why plugins were left out not kept: {e:#}");
+    }
+    super::relay::sync_live_mods(v, &lines, true)
 }
 
-/// The plugins the live build `v` loads on an EchoRelay server, where EchoLoader stands
-/// in for nEVR (`relay::sync_live_mods`): the list [`prepare`] gives nEVR. EchoLoader loads
-/// every plugin before the game's code runs, so a content pack is served whatever nEVR
-/// the version has.
-fn echorelay_plugins(v: &InstalledVersion) -> Vec<PluginLine> {
+/// The plugins the live build `v` loads on an EchoRelay server.
+fn echorelay_plugins(
+    v: &InstalledVersion,
+    rollback: &super::goback::Rollback,
+) -> (Vec<PluginLine>, Vec<LeftOut>) {
     let overlay = Overlay::read(&choices_path(v));
-    let rollback = super::goback::Rollback::cached();
     let served = if overlay.enabled() {
-        served_pack(v, &overlay, true, &rollback)
+        served_pack(v, &overlay, rollback)
     } else {
         None
     };
@@ -1929,11 +2153,10 @@ fn echorelay_plugins(v: &InstalledVersion) -> Vec<PluginLine> {
         v,
         &overlay,
         &catalog,
-        nevr::local_plugins(v),
+        overlay.local_plugins(),
         served.as_ref(),
-        &rollback,
+        rollback,
     )
-    .0
 }
 
 /// The content packs installed in `v` (on or off), as the Mods page lists them.
@@ -1954,7 +2177,7 @@ impl Servers {
     pub fn of(state: &LauncherState) -> Servers {
         Servers {
             packs: state.pack_servers.clone(),
-            // An EchoRelay server isn't nEVR's: those starts go without it.
+            // An EchoRelay server uses its own patch and config format.
             game: state
                 .game_server
                 .as_ref()
@@ -1965,8 +2188,8 @@ impl Servers {
 }
 
 /// The EchoRelay server (its `host:port`, and the account there) the live build `v` plays
-/// on, when a plugin chose one: its starts then go without nEVR (`relay::set_up_live`).
-/// A content pack that is on with a server of its own keeps nEVR, as it needs it.
+/// on, when a plugin chose one. A content pack that is on with a Nakama server of its own
+/// takes priority.
 pub fn echorelay_for(
     state: &LauncherState,
     v: &InstalledVersion,
@@ -1984,13 +2207,13 @@ pub fn echorelay_for(
     (!pack_server).then_some(relay)
 }
 
-/// Pure: the server `s` stands for, when it names one (an empty address: EchoVRCE).
-pub fn backend_of(s: &PackServer) -> Option<nevr::Backend> {
+/// Pure: the server `s` stands for, when it names one (an empty address: default config).
+pub fn backend_of(s: &PackServer) -> Option<Backend> {
     let key = s.server_key.trim();
-    let socket_uri = nevr::socket_uri(&s.address, key)?;
-    Some(nevr::Backend {
-        http_uri: nevr::http_uri(&socket_uri).unwrap_or_default(),
-        socket_uri,
+    let ws = socket_uri(&s.address, key)?;
+    Some(Backend {
+        http_uri: http_uri(&ws).unwrap_or_default(),
+        socket_uri: ws,
         server_key: key.to_string(),
         discord_id: s.discord_id.trim().to_string(),
         password: s.password.clone(),
@@ -2208,15 +2431,6 @@ fn config_lines(
         }
         let overlay_plugin = p.file.eq_ignore_ascii_case(packs::OVERLAY_PLUGIN);
         let mut args = p.args;
-        // An argument nEVR would read as an environment variable could keep every plugin
-        // from loading (one saved before the launcher refused them).
-        args.retain(|key, value| {
-            let env = nevr::expands_env(key) || nevr::expands_env(&value.to_string());
-            if env {
-                tracing::warn!("{}: argument {key} holds ${{…}}: left out", p.file);
-            }
-            !env
-        });
         if !mods_on && p.file.eq_ignore_ascii_case(ASSET_PLUGIN) {
             // An older build loads every patch whatever it's told: none of it, then.
             if !knows_required_only(&plugins_dir(v).join(&p.file)) {
@@ -2233,20 +2447,17 @@ fn config_lines(
             file: p.file,
             enabled,
             args,
-            early: overlay_plugin,
         });
     }
     (lines, left)
 }
 
 /// The pack served at this start: the first one on, when its files are all there, the
-/// overlay plugin is there, its loader loads plugins early (EchoLoader, `echoloader`,
-/// always does; nEVR from its early load pass on) and the game data it replaces is as it
-/// shipped. Otherwise none, logged.
+/// overlay plugin is there, and the game data it replaces is as it shipped. EchoLoader 2
+/// loads every plugin before game code runs, so the overlay always loads early.
 fn served_pack(
     v: &InstalledVersion,
     overlay: &Overlay,
-    echoloader: bool,
     rollback: &super::goback::Rollback,
 ) -> Option<PackRecord> {
     let pack = overlay.packs().into_iter().find(|p| p.enabled)?;
@@ -2273,14 +2484,6 @@ fn served_pack(
         );
         return None;
     }
-    if !echoloader && !packs::nevr_loads_early(&bin) {
-        tracing::warn!(
-            "{}: this nEVR can't load {} before the game reads its data: left out",
-            pack.name,
-            packs::OVERLAY_PLUGIN
-        );
-        return None;
-    }
     // The overlay would refuse it, and the pack's plugins would run on stock data.
     if let Some(manifest) = packs::changed_data(&bin, &pack.content) {
         tracing::warn!(
@@ -2294,12 +2497,17 @@ fn served_pack(
 
 /// Whether the NvrAssetPatches build at `path` takes `required_only` (1.2.0 on).
 fn knows_required_only(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|b| nevr::contains(&b, b"required_only"))
+    std::fs::read(path).is_ok_and(|b| contains(&b, b"required_only"))
 }
 
 /// Mods on or off for `v` (the overlay's "start without mods").
 pub fn set_enabled(v: &InstalledVersion, on: bool) -> Result<()> {
     edit_overlay(v, |o| o.set_enabled(on))
+}
+
+/// Unverified local plugins on or off for `v`.
+pub fn set_local_plugins(v: &InstalledVersion, on: bool) -> Result<()> {
+    edit_overlay(v, |o| o.set_local_plugins(on))
 }
 
 /// `file` on or off (a required plugin can't go off). A pack's plugin turns its whole
@@ -2349,15 +2557,8 @@ pub fn reset_args(v: &InstalledVersion, file: &str) -> Result<()> {
     edit_overlay(v, |o| o.reset_args(file, &defaults))
 }
 
-/// `file`'s arguments. None may hold `${…}`: nEVR would read it as an environment
-/// variable, and an unset one makes it load no plugins at all.
+/// `file`'s arguments.
 pub fn set_args(v: &InstalledVersion, file: &str, args: &BTreeMap<String, String>) -> Result<()> {
-    if let Some((key, _)) = args
-        .iter()
-        .find(|(k, v)| nevr::expands_env(k) || nevr::expands_env(v))
-    {
-        bail!("{key}: nEVR reads ${{…}} as an environment variable, and loads no plugins at all when it isn't set. Leave it out.");
-    }
     edit_overlay(v, |o| o.set_args(file, args))
 }
 
@@ -2808,6 +3009,7 @@ pub fn remove_pack(v: &InstalledVersion, id: &str) -> Result<()> {
 
 /// Adds the DLL at `src` to `v` (copied into its plugins folder, on, with its checksum).
 /// Returns the file name.
+#[cfg(test)]
 pub fn add_local(v: &InstalledVersion, src: &Path) -> Result<String> {
     let file = src
         .file_name()
@@ -2816,11 +3018,14 @@ pub fn add_local(v: &InstalledVersion, src: &Path) -> Result<String> {
     if !is_plugin_file(&file) {
         bail!("{file:?} isn't a plugin file name the launcher takes: letters, digits, '.', '-' and '_', ending in .dll.");
     }
-    if file.eq_ignore_ascii_case(SLOT) || file.eq_ignore_ascii_case(nevr::RUNTIME) {
-        bail!("{file} is part of the mod loader itself, not a plugin.");
+    if file.eq_ignore_ascii_case(SLOT) || file.eq_ignore_ascii_case(NEVR_RUNTIME) {
+        bail!("{file} is part of a mod loader, not a plugin.");
     }
     if NOT_PLUGINS.iter().any(|n| n.eq_ignore_ascii_case(&file)) {
-        bail!("{file} isn't a plugin nEVR loads.");
+        bail!("{file} isn't a plugin EchoLoader loads.");
+    }
+    if std::fs::read(src).is_ok_and(|b| is_nevr_binary(&b)) {
+        bail!("{file} is an nEVR binary and cannot be added.");
     }
     check_free(v, &file)?;
     let sha = download::sha256_file(src)?;
@@ -2883,7 +3088,7 @@ pub fn remove(v: &InstalledVersion, file: &str) -> Result<()> {
 /// Where the mods replaced by an update are kept (`previous-mods/<file>/` with the launcher's
 /// notes on `v`): the file and what the launcher had noted on it.
 fn previous_dir(v: &InstalledVersion) -> PathBuf {
-    nevr::notes_dir(v).join("previous-mods")
+    notes_dir(v).join("previous-mods")
 }
 
 const PREVIOUS_ENTRY: &str = "entry.json";
@@ -3080,7 +3285,7 @@ pub struct ModEntry {
     pub pack: Option<PackSpec>,
     /// A prerelease ([`super::catalogue`]): offered only to whoever tries this mod's.
     pub prerelease: bool,
-    /// What it needs: nEVR versions, other mods on beside it ([`super::catalogue`]).
+    /// What it needs: other mods on beside it ([`super::catalogue`]).
     pub requires: super::catalogue::Requires,
     /// Mods that can't be on beside it (ids).
     pub conflicts: Vec<String>,
@@ -3804,7 +4009,7 @@ pub(crate) mod tests {
     fn tells_a_missing_or_blocked_slot() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(slot_state(dir.path()), SlotState::Missing);
-        std::fs::write(dir.path().join(SLOT), "nEVR").unwrap();
+        std::fs::write(dir.path().join(SLOT), "MZ").unwrap();
         assert_eq!(slot_state(dir.path()), SlotState::Ok);
         // One it can't read (as antivirus holds it): blocked.
         #[cfg(unix)]
@@ -3823,141 +4028,100 @@ pub(crate) mod tests {
 
     #[test]
     fn tells_the_loaders_apart() {
+        // nEVR binaries are treated as Unknown (untrusted).
         let nevr = b"MZ....[NEVR.BOOT] up\0\x014.0.0+182.e418eaa\0rest".as_slice();
-        assert_eq!(
-            classify(Some(nevr), None, None),
-            Loader::Nevr {
-                version: "4.0.0+182.e418eaa".into()
-            }
-        );
-        assert!(classify(Some(nevr), None, None).editable());
-        assert_eq!(
-            classify(Some(b"MZ"), Some(STOCK_SLOT_SHA256), None),
-            Loader::None
-        );
-        assert_eq!(classify(None, None, None), Loader::None);
-        // The launcher's EchoLoader, in nEVR's place on an EchoRelay server: its mods
-        // still change here.
+        assert_eq!(classify(Some(nevr), None), Loader::Unknown);
+        assert!(!classify(Some(nevr), None).editable());
+        assert_eq!(classify(Some(b"MZ"), Some(STOCK_SLOT_SHA256)), Loader::None);
+        assert!(classify(Some(b"MZ"), Some(STOCK_SLOT_SHA256)).editable());
+        assert_eq!(classify(None, None), Loader::None);
+        // EchoLoader 2 (pinned SHA-256).
         let echoloader = classify(
             Some(b"MZ ECHOLOADER_ID:2.0.0:open"),
             Some(&super::super::relay::LOADER_SHA256.to_uppercase()),
-            None,
         );
-        assert_eq!(echoloader, Loader::EchoRelay);
+        assert_eq!(echoloader, Loader::EchoLoader2);
         assert!(echoloader.editable());
         // Another EchoLoader build, or anything else.
         assert_eq!(
-            classify(Some(b"MZ ECHOLOADER_ID:2.0.0:open"), Some("00"), None),
+            classify(Some(b"MZ ECHOLOADER_ID:2.0.0:open"), Some("00")),
             Loader::Unknown
         );
         assert!(!Loader::Unknown.editable());
     }
 
-    /// nEVR 5.4 (one DLL with its identity), and 5.8 on: a host in the slot that carries
-    /// only the identity, and the runtime beside it with everything else.
     #[test]
-    fn tells_a_split_nevr() {
-        let id = "NEVR-BUILD 5.10.0 c8b9cf4c8d39627ec49446127223fdf4ad95574c";
-        let single = format!("MZ [NEVR.BOOT] \0{id}\0");
-        let host = format!("MZ host\0{id}\0");
-        let runtime = format!("MZ [NEVR.BOOT] marked early\0{id}\0");
-        let other = "MZ [NEVR.BOOT]\0NEVR-BUILD 5.9.0 4f1e543c0000000000000000000000000000000a\0";
-        let nevr = |v: &str| Loader::Nevr { version: v.into() };
-        assert_eq!(
-            classify(Some(single.as_bytes()), None, None),
-            nevr("5.10.0")
-        );
-        assert_eq!(
-            classify(Some(host.as_bytes()), None, Some(runtime.as_bytes())),
-            nevr("5.10.0")
-        );
-        let incomplete = Loader::NevrIncomplete {
-            version: "5.10.0".into(),
-        };
-        // Its runtime missing, of another version, or not a runtime at all.
-        assert_eq!(classify(Some(host.as_bytes()), None, None), incomplete);
-        assert_eq!(
-            classify(Some(host.as_bytes()), None, Some(other.as_bytes())),
-            incomplete
-        );
-        assert_eq!(
-            classify(Some(host.as_bytes()), None, Some(id.as_bytes())),
-            incomplete
-        );
-        assert!(!incomplete.editable());
-        // A development build's pair (its version isn't X.Y.Z): whole by its identity, and
-        // a runtime of another commit isn't its own.
-        let dev = "NEVR-BUILD 5.1.2-dev.279+bfe115d7 bfe115d7e31cd8bfa5964736d0d5e91d29d996ce";
-        let dev_host = format!("MZ host\0{dev}\0");
-        let dev_runtime = format!("MZ [NEVR.BOOT]\0{dev}\0");
-        assert_eq!(
-            classify(
-                Some(dev_host.as_bytes()),
-                None,
-                Some(dev_runtime.as_bytes())
-            ),
-            nevr("5.1.2-dev.279+bfe115d7")
-        );
-        let other_commit = dev_runtime.replace("bfe115d7e31c", "000000000000");
-        assert!(matches!(
-            classify(
-                Some(dev_host.as_bytes()),
-                None,
-                Some(other_commit.as_bytes())
-            ),
-            Loader::NevrIncomplete { .. }
-        ));
-    }
-
-    #[test]
-    fn reads_a_split_nevr_from_its_folder() {
+    fn purge_nevr_removes_nevr_and_restores_config_json() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path();
-        let id = "NEVR-BUILD 5.10.0 c8b9cf4c8d39627ec49446127223fdf4ad95574c";
-        std::fs::write(bin.join(SLOT), format!("MZ host\0{id}\0")).unwrap();
-        assert!(!nevr_in(bin));
-        assert!(matches!(slot_facts(bin).0, Loader::NevrIncomplete { .. }));
-        // The runtime arriving is seen, though the slot didn't change.
-        std::fs::write(
-            bin.join(nevr::RUNTIME),
-            format!("MZ [NEVR.BOOT] marked early\0{id}\0"),
-        )
-        .unwrap();
-        assert!(nevr_in(bin));
-        assert_eq!(
-            slot_facts(bin),
-            (
-                Loader::Nevr {
-                    version: "5.10.0".into()
-                },
-                true
-            )
-        );
-    }
-
-    /// A host that loads its runtime from nEVR's root: its runtime is the folder's copy for
-    /// the root, and one beside it (the old layout) doesn't count.
-    #[test]
-    fn reads_a_root_hosts_runtime_from_its_copy_for_the_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path();
-        let id = "NEVR-BUILD 5.17.0 c8b9cf4c8d39627ec49446127223fdf4ad95574c";
-        let runtime = format!("MZ [NEVR.BOOT]\0{id}\0");
-        std::fs::write(
-            bin.join(SLOT),
-            format!("MZ host\0nevr_root_override\0{id}\0"),
-        )
-        .unwrap();
-        std::fs::write(bin.join(nevr::RUNTIME), &runtime).unwrap();
-        assert!(!nevr_in(bin));
-        assert_eq!(
-            loader_problem(bin),
-            Some((nevr::RUNTIME, SlotState::Missing))
-        );
+        let v = live(dir.path());
+        let bin = v.bin_dir();
+        let local = notes_dir(&v);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(bin.join(SLOT), "MZ [NEVR.BOOT] 5.10.0").unwrap();
+        std::fs::write(bin.join(NEVR_RUNTIME), "MZ NEVR-BUILD 5.10.0").unwrap();
+        std::fs::write(bin.join("BugSplat64.nevr.dll"), "MZ").unwrap();
         std::fs::create_dir_all(bin.join("nevr-root")).unwrap();
-        std::fs::write(bin.join(nevr::ROOT_COPY), &runtime).unwrap();
-        assert!(nevr_in(bin));
-        assert_eq!(loader_problem(bin), None);
+        std::fs::write(bin.join("nevr-root").join(NEVR_RUNTIME), "MZ").unwrap();
+        std::fs::write(local.join("config.yaml"), "plugins: []\n").unwrap();
+        std::fs::write(local.join(".credentials.json"), "{}").unwrap();
+        std::fs::write(local.join("config.json.old"), r#"{"fov": 90}"#).unwrap();
+
+        purge_nevr(&v);
+
+        assert!(!bin.join(SLOT).exists());
+        assert!(!bin.join(NEVR_RUNTIME).exists());
+        assert!(!bin.join("BugSplat64.nevr.dll").exists());
+        assert!(!bin.join("nevr-root").exists());
+        assert!(!local.join("config.yaml").exists());
+        assert!(!local.join(".credentials.json").exists());
+        assert!(!local.join("config.json.old").exists());
+        assert_eq!(
+            std::fs::read_to_string(local.join("config.json")).unwrap(),
+            r#"{"fov": 90}"#
+        );
+    }
+
+    #[test]
+    fn purge_nevr_once_runs_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = live(dir.path());
+        let bin = v.bin_dir();
+        std::fs::write(bin.join(NEVR_RUNTIME), "MZ NEVR-BUILD 5.10.0").unwrap();
+
+        assert!(purge_nevr_once(&v));
+        assert!(!bin.join(NEVR_RUNTIME).exists());
+        assert!(notes_dir(&v).join(NEVR_PURGED_MARKER).is_file());
+
+        // A second pass does not run again.
+        std::fs::write(bin.join(NEVR_RUNTIME), "MZ NEVR-BUILD 5.10.0").unwrap();
+        assert!(!purge_nevr_once(&v));
+        assert!(bin.join(NEVR_RUNTIME).is_file());
+    }
+
+    #[test]
+    fn stock_bugsplat_falls_back_when_primary_unreachable() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok(req) = server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(
+                    b"MZ stock bugsplat".to_vec(),
+                ));
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = format!("http://{addr}/pc/base/BugSplat64.dll");
+        download_stock_bugsplat_from(
+            &["http://127.0.0.1:1/pc/base/BugSplat64.dll", &fallback],
+            dir.path(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let _ = handle.join();
+        assert_eq!(
+            std::fs::read(dir.path().join(SLOT)).unwrap(),
+            b"MZ stock bugsplat"
+        );
     }
 
     #[test]
@@ -4038,22 +4202,6 @@ pub(crate) mod tests {
         assert_eq!(back.added()[0].launcher.as_ref().unwrap().version, "1.0");
         // Garbage reads as empty.
         assert_eq!(Overlay::parse("[1,2]"), Overlay::default());
-    }
-
-    #[test]
-    fn shows_what_nevr_did() {
-        let s = Status::parse(
-            "[NEVR.PLUGIN] Loaded: NvrAssetPatches v1.1.0 (API v5) caps=0x22 via plugins\\NvrAssetPatches.dll",
-        );
-        let ps = plugins(
-            &Overlay::default(),
-            &["NvrAssetPatches.dll".into(), "Other.dll".into()],
-            Some(&s),
-            &ModCatalog::default(),
-        );
-        assert_eq!(ps[0].version, "1.1.0");
-        assert!(ps[0].status.as_ref().unwrap().loaded());
-        assert!(ps[1].status.is_none());
     }
 
     #[test]
@@ -4185,14 +4333,12 @@ pub(crate) mod tests {
         assert!(ps[0].enabled && !ps[1].enabled);
     }
 
-    /// A live version with nEVR in its slot, the update's plugin, and EchoRelay's patch
-    /// still in `plugins/`.
+    /// A live version with the update's plugin and EchoRelay's old patch in `plugins/`.
     pub(crate) fn live(dir: &Path) -> InstalledVersion {
         let root = dir.join("pc");
         let bin = root.join(paths::ARENA_DIR).join("bin/win10");
         std::fs::create_dir_all(plugins_in(&bin)).unwrap();
         std::fs::write(bin.join("echovr.exe"), "MZ").unwrap();
-        std::fs::write(bin.join(SLOT), "MZ [NEVR.BOOT] \x004.0.0+1.abcdef0\0").unwrap();
         // 1.2.0 on: it takes required_only.
         std::fs::write(
             bin.join("plugins/NvrAssetPatches.dll"),
@@ -4364,25 +4510,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn writes_nevrs_list_before_a_start() {
+    fn syncs_active_mods_before_a_start() {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
         let bin = v.bin_dir();
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
-        // The old loader's place: nEVR won't start beside it, so it goes.
-        std::fs::write(bin.join("dbgcore.dll"), "MZ EchoLoader 1").unwrap();
+        let active = bin.join(super::super::relay::LIVE_PLUGINS);
+        let loader_local = bin.join(super::super::relay::LOADER_LOCAL);
         before_start(&v, false, &Servers::default(), &BTreeMap::new()).unwrap();
-        assert!(!bin.join("dbgcore.dll").exists());
+        assert!(active.join("NvrAssetPatches.dll").is_file());
+        assert!(!active.join("dbgcore.dll").exists());
         assert!(bin.join("plugins/dbgcore.dll").exists());
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(text.contains("file: \"NvrAssetPatches.dll\"\n    enabled: true"));
-        assert!(!text.contains("dbgcore"));
-        assert_eq!(
-            read(&v).loader,
-            Loader::Nevr {
-                version: "4.0.0+1.abcdef0".into()
-            }
-        );
+        assert_eq!(read(&v).loader, Loader::None);
 
         // A plugin added from disk isn't verified: left out while local plugins are off,
         // and a DLL put into the folder by hand too.
@@ -4391,8 +4529,7 @@ pub(crate) mod tests {
         add_local(&v, &src).unwrap();
         std::fs::write(bin.join("plugins/Dropped.dll"), "MZ dropped").unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(!text.contains("MyMod") && !text.contains("Dropped"));
+        assert!(!active.join("MyMod.dll").exists() && !active.join("Dropped.dll").exists());
         let view = read(&v);
         assert!(!view.local_plugins);
         assert!(view.plugins.iter().filter(|p| !p.verified).count() == 2);
@@ -4400,42 +4537,28 @@ pub(crate) mod tests {
             .plugins
             .iter()
             .any(|p| p.file == "NvrAssetPatches.dll" && p.verified));
-        // With local plugins on in the loader's config they're listed, while their file is
-        // the one added; the switch stays when the launcher writes the file again.
-        std::fs::write(&yaml, format!("{text}x-local-plugins: true\n")).unwrap();
+        // With local plugins on in launcher choices they're mirrored, while their file is
+        // the one added.
+        set_local_plugins(&v, true).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(text.contains("\"MyMod.dll\"") && text.contains("\"Dropped.dll\""));
-        assert!(nevr::local_plugins_in(&text) && read(&v).local_plugins);
+        assert!(active.join("MyMod.dll").is_file() && active.join("Dropped.dll").is_file());
+        assert!(read(&v).local_plugins);
         std::fs::remove_file(bin.join("plugins/Dropped.dll")).unwrap();
         std::fs::write(bin.join("plugins/MyMod.dll"), "MZ swapped").unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!std::fs::read_to_string(&yaml).unwrap().contains("MyMod"));
+        assert!(!active.join("MyMod.dll").exists());
 
         // Mods off: only the required ones, NvrAssetPatches with its required patches.
         set_enabled(&v, false).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(text.contains("file: \"NvrAssetPatches.dll\"\n    enabled: true"));
-        assert!(text.contains("\"required_only\":\"true\""));
-        assert!(!text.contains("MyMod"));
+        assert!(active.join("NvrAssetPatches.dll").is_file());
+        let local_text = std::fs::read_to_string(&loader_local).unwrap();
+        assert!(local_text.contains("\"required_only\": \"true\""));
+        assert!(!active.join("MyMod.dll").exists());
         // An older NvrAssetPatches would load every patch: left out with mods off.
         std::fs::write(bin.join("plugins/NvrAssetPatches.dll"), "MZ 1.1.0").unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!std::fs::read_to_string(&yaml)
-            .unwrap()
-            .contains("NvrAssetPatches"));
-        std::fs::write(
-            bin.join("plugins/NvrAssetPatches.dll"),
-            "MZ shipped required_only",
-        )
-        .unwrap();
-
-        // Without nEVR, nothing is written.
-        std::fs::write(bin.join(SLOT), "MZ stock").unwrap();
-        std::fs::remove_file(&yaml).unwrap();
-        before_start(&v, false, &Servers::default(), &BTreeMap::new()).unwrap();
-        assert!(!yaml.exists());
+        assert!(!active.join("NvrAssetPatches.dll").exists());
     }
 
     /// Puts catalogue mod `id` `version` into `v` as an install would note it.
@@ -4487,7 +4610,6 @@ pub(crate) mod tests {
             "2.0.0",
             Added {
                 requires: Requires {
-                    nevr: None,
                     mods: vec![Dependency {
                         id: "base".into(),
                         version: ">=1.2.0".into(),
@@ -4548,7 +4670,6 @@ pub(crate) mod tests {
             "1.0.0",
             Added {
                 requires: Requires {
-                    nevr: None,
                     mods: vec![Dependency {
                         id: "needy".into(),
                         version: String::new(),
@@ -4655,44 +4776,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_argument_nevr_reads_as_a_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let v = live(dir.path());
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
-        let args = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        // Refused when saved...
-        let env = args(&[("logging", "verbose"), ("log_dir", "${HOME}/logs")]);
-        assert!(set_args(&v, ASSET_PLUGIN, &env).is_err());
-        // ...and one saved before is left out of config.yaml, the plugin and the rest stay.
-        edit_overlay(&v, |o| o.set_args(ASSET_PLUGIN, &env)).unwrap();
-        prepare(&v, &Servers::default()).unwrap();
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(text.contains("\"NvrAssetPatches.dll\""));
-        assert!(text.contains("\"logging\":\"verbose\""));
-        assert!(!text.contains("${"));
-        // An unterminated ${ is no variable to nEVR.
-        set_args(&v, ASSET_PLUGIN, &args(&[("note", "costs ${5")])).unwrap();
-    }
-
-    #[test]
     fn installs_adds_and_removes_plugins() {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
         let bin = v.bin_dir();
+        let active = bin.join(super::super::relay::LIVE_PLUGINS);
         let src = dir.path().join("MyMod.dll");
         std::fs::write(&src, "MZ mine").unwrap();
         assert_eq!(add_local(&v, &src).unwrap(), "MyMod.dll");
         let view = read(&v);
-        // EchoRelay's patch isn't a plugin nEVR loads: not listed.
+        // EchoRelay's patch isn't a launcher-managed plugin: not listed.
         assert!(view.plugins.iter().all(|p| p.file != "dbgcore.dll"));
         let mine = view.plugins.iter().find(|p| p.file == "MyMod.dll").unwrap();
         assert!(mine.enabled && mine.present && mine.removable());
-        let o = Overlay::read(&nevr::local_dir(&v).join(CHOICES));
+        let o = Overlay::read(&notes_dir(&v).join(CHOICES));
         assert_eq!(
             o.added()[0].sha256.as_deref(),
             Some(download::sha256_file(&src).unwrap().as_str())
@@ -4706,6 +4803,10 @@ pub(crate) mod tests {
         let relay = dir.path().join("dbgcore.dll");
         std::fs::write(&relay, "MZ").unwrap();
         assert!(add_local(&v, &relay).is_err());
+        // nEVR binaries are refused even under another file name.
+        let disguised_nevr = dir.path().join("TotallyFine.dll");
+        std::fs::write(&disguised_nevr, "MZ [NEVR.BOOT] sneaky").unwrap();
+        assert!(add_local(&v, &disguised_nevr).is_err());
 
         // The game needs it: it can't be turned off, and stays on with mods off.
         assert!(set_plugin_enabled(&v, "NvrAssetPatches.dll", false).is_err());
@@ -4722,28 +4823,23 @@ pub(crate) mod tests {
 
         // A required plugin added by hand (the update doesn't ship it yet) is required
         // all the same: on, also with mods off, and it can't be turned off.
-        let fix = dir.path().join("NvrXmlHttpFix.dll");
-        std::fs::write(&fix, "MZ fix").unwrap();
-        add_local(&v, &fix).unwrap();
+        let gpu = dir.path().join("NvrGpuRating.dll");
+        std::fs::write(&gpu, "MZ gpu").unwrap();
+        add_local(&v, &gpu).unwrap();
         let p = read(&v)
             .plugins
             .into_iter()
-            .find(|p| p.file == "NvrXmlHttpFix.dll")
+            .find(|p| p.file == "NvrGpuRating.dll")
             .unwrap();
         assert!(p.required && p.enabled);
-        assert!(set_plugin_enabled(&v, "NvrXmlHttpFix.dll", false).is_err());
-        // It came from disk: listed only with local plugins on.
+        assert!(set_plugin_enabled(&v, "NvrGpuRating.dll", false).is_err());
+        // It came from disk: mirrored only with local plugins on.
         assert!(!p.verified);
         prepare(&v, &Servers::default()).unwrap();
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
-        assert!(!std::fs::read_to_string(&yaml)
-            .unwrap()
-            .contains("NvrXmlHttpFix.dll"));
-        std::fs::write(&yaml, "x-local-plugins: true\n").unwrap();
+        assert!(!active.join("NvrGpuRating.dll").exists());
+        set_local_plugins(&v, true).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(std::fs::read_to_string(&yaml)
-            .unwrap()
-            .contains("NvrXmlHttpFix.dll"));
+        assert!(active.join("NvrGpuRating.dll").is_file());
 
         remove(&v, "MyMod.dll").unwrap();
         assert!(!bin.join("plugins/MyMod.dll").exists());
@@ -4848,13 +4944,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
         with_pack(&v);
-        std::fs::write(
-            v.bin_dir().join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
         let overlay = Overlay::read(&choices_path(&v));
-        assert!(served_pack(&v, &overlay, false, &Rollback::default()).is_some());
+        assert!(served_pack(&v, &overlay, &Rollback::default()).is_some());
         let blocked = Rollback {
             blocked: vec![Block {
                 part: "mod".into(),
@@ -4864,7 +4955,7 @@ pub(crate) mod tests {
             }],
             ..Default::default()
         };
-        assert!(served_pack(&v, &overlay, false, &blocked).is_none());
+        assert!(served_pack(&v, &overlay, &blocked).is_none());
         let (lines, _) = config_lines(&v, &overlay, &ModCatalog::builtin(), false, None, &blocked);
         assert!(!lines
             .iter()
@@ -4901,7 +4992,6 @@ pub(crate) mod tests {
             version: "2.0.0".into(),
             file: "Cool.dll".into(),
             requires: Requires {
-                nevr: Some(">=5.3.0".into()),
                 mods: vec![Dependency {
                     id: "base".into(),
                     version: ">=1.2.0".into(),
@@ -4912,33 +5002,20 @@ pub(crate) mod tests {
         };
         let none = Rollback::default();
         let base = on("base", "1.2.0");
-        assert_eq!(
-            needs_ok_with(Some("5.3.1"), std::slice::from_ref(&base), &m, &none),
-            None
-        );
-        assert!(
-            needs_ok_with(Some("5.2.1"), std::slice::from_ref(&base), &m, &none)
-                .unwrap()
-                .contains("nEVR")
-        );
-        // nEVR not known (another loader): not in the way.
-        assert_eq!(
-            needs_ok_with(None, std::slice::from_ref(&base), &m, &none),
-            None
-        );
-        assert!(needs_ok_with(None, &[on("base", "1.0.0")], &m, &none)
+        assert_eq!(needs_ok_with(std::slice::from_ref(&base), &m, &none), None);
+        assert!(needs_ok_with(&[on("base", "1.0.0")], &m, &none)
             .unwrap()
             .contains("needs base"));
         // A prerelease of what it needs counts.
         assert_eq!(
-            needs_ok_with(None, &[on("base", "1.3.0-beta.1")], &m, &none),
+            needs_ok_with(&[on("base", "1.3.0-beta.1")], &m, &none),
             None
         );
         let mut off = base.clone();
         off.enabled = false;
-        assert!(needs_ok_with(None, &[off], &m, &none).is_some());
+        assert!(needs_ok_with(&[off], &m, &none).is_some());
         assert!(
-            needs_ok_with(None, &[base.clone(), on("rival", "1.0.0")], &m, &none)
+            needs_ok_with(&[base.clone(), on("rival", "1.0.0")], &m, &none)
                 .unwrap()
                 .contains("rival")
         );
@@ -4951,26 +5028,24 @@ pub(crate) mod tests {
             }],
             ..Default::default()
         };
-        assert!(needs_ok_with(None, &[base], &m, &blocked)
+        assert!(needs_ok_with(&[base], &m, &blocked)
             .unwrap()
             .contains("blocked"));
     }
 
     #[test]
-    fn serves_a_pack_only_when_nevr_can_load_its_overlay_early() {
+    fn serves_a_pack_with_echoloader() {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
         let bin = v.bin_dir();
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
+        let active = bin.join(super::super::relay::LIVE_PLUGINS);
+        let loader_local = bin.join(super::super::relay::LOADER_LOCAL);
         with_pack(&v);
-        let listed = |name: &str| std::fs::read_to_string(&yaml).unwrap().contains(name);
+        let mirrored = |name: &str| active.join(name).is_file();
 
-        // This nEVR has no early load pass: neither the overlay nor the pack's plugins
-        // (they would run on stock game data).
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!listed("NvrContentOverlay") && !listed("One.dll") && !listed("Two.dll"));
         let view = read(&v);
-        assert!(!view.loads_early && view.packs[0].present && view.packs[0].record.enabled);
+        assert!(view.loads_early && view.packs[0].present && view.packs[0].record.enabled);
         assert!(
             view.plugins
                 .iter()
@@ -4978,49 +5053,34 @@ pub(crate) mod tests {
                 .count()
                 == 2
         );
-
-        // One that has it: the overlay early, serving the pack, and the pack's plugins.
-        std::fs::write(
-            bin.join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
-        prepare(&v, &Servers::default()).unwrap();
-        let text = std::fs::read_to_string(&yaml).unwrap();
-        assert!(text.contains(
-            "file: \"NvrContentOverlay.dll\"\n    enabled: true\n    early: true\n    args: {\"active\":\"test\"}"
-        ));
-        assert!(listed("\"One.dll\"") && listed("\"Two.dll\""));
-        assert!(!text.contains("One.ini"));
+        let text = std::fs::read_to_string(&loader_local).unwrap();
+        assert!(text.contains("NvrContentOverlay.dll") && text.contains("\"active\": \"test\""));
+        assert!(mirrored("NvrContentOverlay.dll") && mirrored("One.dll") && mirrored("Two.dll"));
+        assert!(mirrored("One.ini"));
 
         // A pack plugin's switch is the pack's: both off, the overlay out too.
         set_plugin_enabled(&v, "One.dll", false).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!listed("NvrContentOverlay") && !listed("One.dll") && !listed("Two.dll"));
+        assert!(!mirrored("NvrContentOverlay.dll") && !mirrored("One.dll") && !mirrored("Two.dll"));
         assert!(!read(&v).packs[0].record.enabled);
         set_pack_enabled(&v, "test", true).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(listed("NvrContentOverlay") && listed("Two.dll"));
+        assert!(mirrored("NvrContentOverlay.dll") && mirrored("Two.dll"));
 
         // Mods off: no pack. A missing content pack: no pack either.
         set_enabled(&v, false).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!listed("NvrContentOverlay") && !listed("One.dll"));
+        assert!(!mirrored("NvrContentOverlay.dll") && !mirrored("One.dll"));
         set_enabled(&v, true).unwrap();
         std::fs::remove_file(content_dir(&v, "test").join("content.json")).unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!listed("NvrContentOverlay") && !listed("One.dll"));
+        assert!(!mirrored("NvrContentOverlay.dll") && !mirrored("One.dll"));
         assert!(!read(&v).packs[0].present);
     }
 
     /// `v`'s pack (from [`with_pack`]) built from a manifest that is stock now (`stock`) or
-    /// not; with the nEVR that loads plugins early. The manifest's path.
+    /// not. The manifest's path.
     pub(crate) fn with_pack_data(v: &InstalledVersion, stock: bool) -> PathBuf {
-        std::fs::write(
-            v.bin_dir().join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
         let game = Path::new(&v.root).join(paths::ARENA_DIR);
         let manifests = game.join("_data/5932408047/rad15/win10/manifests");
         std::fs::create_dir_all(&manifests).unwrap();
@@ -5058,11 +5118,6 @@ pub(crate) mod tests {
     fn serves_no_pack_on_game_data_an_old_installer_repacked() {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
-        std::fs::write(
-            v.bin_dir().join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
         with_pack(&v);
         let game = Path::new(&v.root).join(paths::ARENA_DIR);
         let manifests = game.join("_data/5932408047/rad15/win10/manifests");
@@ -5078,24 +5133,24 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
-        let listed = |name: &str| std::fs::read_to_string(&yaml).unwrap().contains(name);
+        let active = v.bin_dir().join(super::super::relay::LIVE_PLUGINS);
+        let mirrored = |name: &str| active.join(name).is_file();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(listed("NvrContentOverlay") && listed("One.dll"));
+        assert!(mirrored("NvrContentOverlay.dll") && mirrored("One.dll"));
         assert!(!read(&v).repacked);
 
         // Repacked: neither the overlay (it would refuse) nor the pack's plugins (they
         // would run on stock data).
         std::fs::write(&manifest, "repacked by install.bat").unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!listed("NvrContentOverlay") && !listed("One.dll") && !listed("Two.dll"));
+        assert!(!mirrored("NvrContentOverlay.dll") && !mirrored("One.dll") && !mirrored("Two.dll"));
         assert!(read(&v).repacked);
 
         // Repaired, with the old installer's .bak still beside it: served again.
         std::fs::write(&manifest, "stock").unwrap();
         std::fs::write(manifests.join("48037dc70b0ecab2.bak"), "stock").unwrap();
         prepare(&v, &Servers::default()).unwrap();
-        assert!(listed("NvrContentOverlay") && listed("Two.dll"));
+        assert!(mirrored("NvrContentOverlay.dll") && mirrored("Two.dll"));
         assert!(!read(&v).repacked);
     }
 
@@ -5103,45 +5158,38 @@ pub(crate) mod tests {
     fn plays_on_a_plugins_server_unless_a_pack_that_is_on_has_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let v = live(dir.path());
-        std::fs::write(
-            v.bin_dir().join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
         with_pack(&v);
-        let yaml = nevr::local_dir(&v).join(nevr::CONFIG);
-        let text = || std::fs::read_to_string(&yaml).unwrap();
+        let config = notes_dir(&v).join("config.json");
+        std::fs::create_dir_all(notes_dir(&v)).unwrap();
+        std::fs::write(&config, r#"{"own": true}"#).unwrap();
+        let text = || std::fs::read_to_string(&config).unwrap();
         let server = |address: &str| PackServer {
             address: address.into(),
             server_key: "k".into(),
             discord_id: "42".into(),
             password: "pw".into(),
         };
-        let login = nevr::local_dir(&v).join(nevr::CREDENTIALS);
-        std::fs::write(&login, "{}").unwrap();
 
-        // The plugin's server, the EchoVRCE sign-in waiting beside it.
+        // The plugin's server, the player's own config.json waiting beside it.
         let mut servers = Servers {
             packs: BTreeMap::new(),
             game: Some(server("plugin.example")),
         };
         prepare(&v, &servers).unwrap();
-        assert!(text().contains("socket_uri: \"ws://plugin.example:7350/ws?format=evr&token=k\""));
-        assert!(text().contains("discord_id: \"42\""));
-        assert!(!login.exists());
+        assert!(text().contains("ws://plugin.example:7350/ws?format=evr&token=k"));
+        assert!(text().contains("discordid=42"));
 
         // The pack that is on plays on its own.
         servers.packs.insert("test".into(), server("pack.example"));
         prepare(&v, &servers).unwrap();
         assert!(text().contains("ws://pack.example:7350") && !text().contains("plugin.example"));
 
-        // Pack off: the plugin's again. Neither: EchoVRCE, and its sign-in is back.
+        // Pack off: the plugin's again. Neither: player's own config.json is back.
         set_pack_enabled(&v, "test", false).unwrap();
         prepare(&v, &servers).unwrap();
         assert!(text().contains("ws://plugin.example:7350") && !text().contains("pack.example"));
         prepare(&v, &Servers::default()).unwrap();
-        assert!(!text().contains("services:"));
-        assert!(login.is_file());
+        assert_eq!(text(), r#"{"own": true}"#);
     }
 
     /// The live build plays on a plugin's EchoRelay server, unless a pack that is on has a
@@ -5210,43 +5258,6 @@ pub(crate) mod tests {
             .plugins
             .iter()
             .any(|p| p.file == "One.dll" || p.file == "Two.dll"));
-    }
-
-    #[test]
-    fn a_config_yaml_of_your_own_keeps_what_you_set() {
-        // As a player had it: their own config.yaml with the pack's overlay and plugins,
-        // and a config.json of their own.
-        let dir = tempfile::tempdir().unwrap();
-        let v = live(dir.path());
-        std::fs::write(
-            v.bin_dir().join(SLOT),
-            "MZ [NEVR.BOOT] plugin(s) marked early;  4.0.1 ",
-        )
-        .unwrap();
-        with_pack(&v);
-        let local = nevr::local_dir(&v);
-        std::fs::create_dir_all(&local).unwrap();
-        let own = "# mine\nplugins:\n  - name: \"NvrContentOverlay\"\n    early: true\n  - name: \"Music\"\nnetwork:\n  tick_rate_hz: 90\n";
-        std::fs::write(local.join(nevr::CONFIG), own).unwrap();
-        std::fs::write(local.join(nevr::GAME_CONFIG), "{\"fov\": 90}").unwrap();
-        take_notices();
-        before_start(&v, false, &Servers::default(), &BTreeMap::new()).unwrap();
-        // The Mods page's plugins are set in it; the rest stays.
-        let yaml = std::fs::read_to_string(local.join(nevr::CONFIG)).unwrap();
-        assert!(yaml.contains("\"NvrContentOverlay.dll\"") && yaml.contains("\"One.dll\""));
-        assert!(!yaml.contains("Music"));
-        assert!(yaml.contains("# mine\n") && yaml.contains("network:\n  tick_rate_hz: 90\n"));
-        assert!(!local.join("config.yaml.old").exists());
-        assert!(!local.join(nevr::GAME_CONFIG).exists());
-        assert!(local.join(nevr::GAME_CONFIG_OLD).is_file());
-        let notices = take_notices();
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        // The next start keeps it too (a required plugin may have come), and says nothing.
-        before_start(&v, false, &Servers::default(), &BTreeMap::new()).unwrap();
-        let again = std::fs::read_to_string(local.join(nevr::CONFIG)).unwrap();
-        assert!(again.contains("# mine\n") && again.contains("tick_rate_hz: 90"));
-        assert!(!local.join("config.yaml.old").exists());
-        assert!(take_notices().is_empty());
     }
 
     /// The tray's notices wait for the window: each once, the newest 20, gone once taken.
@@ -5516,8 +5527,8 @@ pub(crate) mod tests {
             ["bin", "plugins"].iter().collect::<PathBuf>()
         );
 
-        // Where nEVR looks for plugins is `plugins_in`'s one line: no other place of the
-        // launcher joins it by hand. (A pack's zip, and the launcher's own plugins folder
+        // Where EchoLoader looks for source plugins is `plugins_in`'s one line: no other place
+        // of the launcher joins it by hand. (A pack's zip, and the launcher's own plugins folder
         // in its data folder, are not the game's.)
         fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -5541,11 +5552,9 @@ pub(crate) mod tests {
             let name = f.file_name().unwrap().to_string_lossy();
             let text = std::fs::read_to_string(f).unwrap();
             for (n, line) in text.lines().enumerate() {
-                // home.rs: the folder in a version's folder in the launcher's, and the old
-                // layout's it moves from.
-                let own = matches!(&*name, "packs.rs" | "plugins.rs" | "home.rs");
+                let own = matches!(&*name, "packs.rs" | "plugins.rs");
                 let staged = line.contains("staging.join(");
-                let def = line.contains("bin.join(PLUGINS)") || name == "home.rs";
+                let def = line.contains("bin.join(PLUGINS)");
                 if (line.contains(&by_name) && !own && !staged)
                     || (line.contains(&by_const) && !(staged || def))
                 {

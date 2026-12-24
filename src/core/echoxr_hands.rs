@@ -1,10 +1,10 @@
 //! EchoXR Hands (github.com/EchoTools/EchoXR-Hands, by heisthecat31):
 //! your own fingers on Echo VR's hands, from OpenXR hand tracking. Its package goes into the
 //! game's `bin/win10/EchoXR/Hands`: an OpenXR API layer (`layer/`) that reads your fingers in
-//! the game's own OpenXR session, and the nEVR plugin. The launcher puts the plugin into
-//! `plugins/`, where nEVR loads it like the update's plugins, takes it out again when hand
-//! tracking is off, and enables the layer for each start ([`layer_env`]; on Linux an implicit
-//! layer in the prefix's registry, see `linux::echoxr::hands_layer`). Its settings
+//! the game's own OpenXR session, and the game plugin. The launcher puts the plugin into
+//! `plugins/`, where EchoLoader 2 loads it like the update's plugins, takes it out again when
+//! hand tracking is off, and enables the layer for each start ([`layer_env`]; on Linux an
+//! implicit layer in the prefix's registry, see `linux::echoxr::hands_layer`). Its settings
 //! (`EchoXRHands.txt`) show on the Mods page from a description
 //! (docs/plugins/echoxr-hands.plugin.json, see [`super::launcher::plugin_settings`]).
 //! It plays with EchoXR, on every runtime with hand tracking (SteamVR, WiVRn, Virtual Desktop).
@@ -24,7 +24,7 @@ const URL: &str = "https://release.echovr.de/launcher/plugins/EchoXR-Hands-v0.4.
 const SHA256: &str = "5871538e6b2bd8832a13c9acd648bc5faaee4f52665ae1bf97050ba35f0807a6";
 /// Who made it, as the Mods page credits it.
 pub const AUTHORS: &str = "heisthecat31";
-/// The plugin, as nEVR loads it from `plugins/`.
+/// The plugin, as EchoLoader 2 loads it from `plugins/`.
 pub const PLUGIN: &str = "EchoXRHands.dll";
 /// Its settings beside it (re-read while the game runs).
 const SETTINGS: &str = "EchoXRHands.txt";

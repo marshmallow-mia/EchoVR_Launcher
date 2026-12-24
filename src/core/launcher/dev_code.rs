@@ -6,13 +6,11 @@
 //! entries too, over published ones with the same id (the first code's over a later one's).
 //! A code is 26 base32 characters (130 bits), never logged. A folder may also have a
 //! `channel.json` (`{"name": "…"}`, root's) naming the channel, and with `"overlay": "<name>"`
-//! a test channel for Echo VR's PC update: `updates-nevr-<name>/` on top of the followed
-//! channel's, so a code can bring an nEVR release (and its files) before the channels have
-//! it. (The Quest follows nEVR's channels, Play's picker.) With
-//! `"echoxr": "<version>"` (our folders only, not a gated one) EchoXR starts use that test
-//! build, if the launcher pins it ([`crate::core::echoxr::build`]), and with
-//! `"echoxr_verbose": "max"` its `runtime.log` logs everything (`EchoXR.exe --verbose max`, a
-//! build that takes it).
+//! a test channel for Echo VR's PC update: `updates-<name>/` on top of the followed
+//! channel's. With `"echoxr": "<version>"` (our folders only, not a gated one) EchoXR
+//! starts use that test build, if the launcher pins it ([`crate::core::echoxr::build`]),
+//! and with `"echoxr_verbose": "max"` its `runtime.log` logs everything (`EchoXR.exe
+//! --verbose max`, a build that takes it).
 //!
 //! A third-party developer's channel (restricted, or public) isn't under `launcher/dev/`:
 //! it's behind the EchoVRCE sign-in, `launcher/gated/dev/<code>/` ([`crate::core::http::GATED`]).
@@ -274,9 +272,7 @@ impl Status {
                     if *plugins == 1 { "plugin" } else { "plugins" }
                 );
                 if let Some(o) = overlay {
-                    line.push_str(&format!(
-                        " Echo VR updates include its test channel {o} (PC and Quest)."
-                    ));
+                    line.push_str(&format!(" Echo VR updates include its test channel {o}."));
                 }
                 if let Some(v) = echoxr {
                     line.push_str(&if crate::core::echoxr::knows_test(v) {
@@ -371,11 +367,12 @@ fn parse_channel(text: &str) -> Option<String> {
 }
 
 /// Pure: the `overlay` in a `channel.json`: 1 to 32 of a-z, 0-9 and `-`, so it can only
-/// name a folder `updates-nevr-<it>/` on release.echovr.de.
+/// name a folder `updates-<it>/` on release.echovr.de (never an nEVR channel).
 fn parse_overlay(text: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let o = v.get("overlay")?.as_str()?.trim();
     ((1..=32).contains(&o.len())
+        && !o.contains("nevr")
         && o.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
     .then(|| o.to_string())
@@ -639,13 +636,13 @@ mod tests {
             Status::Found {
                 mods: 1,
                 plugins: 0,
-                name: Some("nEVR 6 test".into()),
-                overlay: Some("nevr6".into()),
+                name: Some("PC test".into()),
+                overlay: Some("staging".into()),
                 echoxr: None,
                 echoxr_verbose: None
             }
             .line(),
-            "nEVR 6 test: 1 mod, 0 plugins. Echo VR updates include its test channel nevr6 (PC and Quest)."
+            "PC test: 1 mod, 0 plugins. Echo VR updates include its test channel staging."
         );
         assert_eq!(
             Status::Found {
@@ -702,14 +699,15 @@ mod tests {
         assert_eq!(parse_channel(r#"{"name": ""}"#), None);
         assert_eq!(parse_channel("nope"), None);
         assert_eq!(
-            parse_overlay(r#"{"name": "t", "overlay": " nevr6 "}"#).as_deref(),
-            Some("nevr6")
+            parse_overlay(r#"{"name": "t", "overlay": " staging "}"#).as_deref(),
+            Some("staging")
         );
         for bad in [
             r#"{"name": "t"}"#,
             r#"{"overlay": ""}"#,
+            r#"{"overlay": "nevr6"}"#,
             r#"{"overlay": "../updates"}"#,
-            r#"{"overlay": "Nevr6"}"#,
+            r#"{"overlay": "Staging"}"#,
             r#"{"overlay": "a/b"}"#,
             r#"{"overlay": 6}"#,
             r#"{"overlay": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,

@@ -1,267 +1,19 @@
-//! Echo VR on the Quest: nEVR's build, from nEVR's signed releases, installed and
-//! updated over adb; which version is installed, and starting/stopping it.
-//!
-//! Which release goes onto the headset is the player's pick of nEVR's channels (stable or
-//! beta, [`NevrChannel`], Play's picker), straight from nEVR's signed manifest the way
-//! Crafter's Quest installer does it ([`nevr_release::quest_offer`]): nothing of ours in
-//! between. The APK is the same for every player of a channel.
+//! Echo VR on the Quest over adb: device detection, launching/stopping an already-installed
+//! build, and pulling non-nEVR game logs. Quest APK/data installation is currently
+//! unavailable while a replacement for nEVR is prepared.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
 
 use anyhow::{bail, Result};
 
-use super::versions::Step;
 use crate::core::adb::{self, PACKAGE};
-use crate::core::download::{self, Progress};
 use crate::core::error::UiError;
-use crate::core::nevr_release::{self, NevrChannel, QuestRelease};
 use crate::core::paths;
-use crate::core::quest_install::{self, ApkInstall, MAIN_USER};
+use crate::core::quest_install::{self, MAIN_USER};
 
-pub const DATA_ZIP: &str = "_data.zip";
-/// How an install or update ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// nEVR `version` is on the headset now.
-    Installed(String),
-    /// It already was.
-    UpToDate(String),
-}
-
-static CHANNEL: Mutex<NevrChannel> = Mutex::new(NevrChannel::Stable);
-
-/// Takes launcher.json's Quest channel; called whenever the settings are loaded or saved.
-pub fn set_channel(channel: NevrChannel) {
-    *CHANNEL.lock().unwrap_or_else(|p| p.into_inner()) = channel;
-}
-
-/// The channel the Quest follows now.
-pub fn channel() -> NevrChannel {
-    *CHANNEL.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn staging() -> PathBuf {
-    paths::downloads_dir()
-}
-
-/// What nEVR's manifest offers the Quest now: its channels' releases, and the followed
-/// one's ([`channel`]). An `Err` is the manifest refused.
-pub fn offer(cancel: &AtomicBool) -> Result<nevr_release::QuestOffer> {
-    nevr_release::quest_offer(channel().name(), cancel).map_err(|e| refused(e).into_error())
-}
-
-/// The release the followed channel offers, checked against nEVR's signed manifest.
-pub fn offered(cancel: &AtomicBool) -> Result<QuestRelease> {
-    offer(cancel)?.release.map_err(|e| {
-        let e = refused(e);
-        if e.step != 7 {
-            return e.into_error();
-        }
-        UiError::new(
-            "Not on this channel",
-            format!(
-                "nEVR has no Echo VR for the Quest on its {} channel right now. Pick the other one under VERSION on the Play page, or try again later.",
-                channel().label()
-            ),
-        )
-        .into()
-    })
-}
-
-fn refused(e: nevr_release::Refused) -> nevr_release::Refused {
-    if e.step != nevr_release::CANCELLED {
-        tracing::warn!(
-            "Quest: nEVR's {} release refused at step {}: {}",
-            channel().name(),
-            e.step,
-            e.detail
-        );
-    }
-    e
-}
-
-/// Pure: whether what is installed is release `r`'s APK (its versionCode, then its bytes:
-/// `sha` is asked for only when the code matches).
-fn is_release(
-    installed: &quest_install::Installed,
-    r: &QuestRelease,
-    sha: impl FnOnce(&str) -> Option<String>,
-) -> bool {
-    installed.version_code == Some(r.version_code)
-        && sha(&installed.path).as_deref() == Some(r.apk.sha256.as_str())
-}
-
-/// How the release goes onto the headset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    /// Over what the main profile has (`adb install -r`): its settings and app data stay.
-    InPlace,
-    /// Settings copied off, uninstalled, installed, settings put back: Reinstall, the
-    /// fallback when the update in place didn't go through, or Echo VR only in another profile.
-    Clean,
-    /// Nothing on the headset: installed, and a copy of settings still waiting goes back.
-    Fresh,
-}
-
-/// Pure: the route for what is installed (`have`) and whether Reinstall was asked for.
-fn route(have: Option<&quest_install::Installed>, reinstall: bool) -> Route {
-    match have {
-        None => Route::Fresh,
-        Some(i) if i.in_main() && !reinstall => Route::InPlace,
-        Some(_) => Route::Clean,
-    }
-}
-
-/// Puts the offered nEVR release onto the headset's main profile: nEVR's APKs share one
-/// signing key, so an update goes on in place and keeps the settings and the app's data.
-/// Only when that doesn't go through (another signer, a newer build, another refusal), when
-/// Echo VR is only in another profile, or when `reinstall` asks for it, is it a clean install:
-/// the settings are copied off first (nothing is uninstalled when that fails), then uninstall,
-/// install, settings back. Then the game data when it isn't there, then the checks.
-/// `reinstall` also does it when the release is already there.
-pub fn install(cancel: &AtomicBool, reinstall: bool, on: &mut dyn FnMut(Step)) -> Result<Outcome> {
-    ready()?;
-    on(Step::Status("Checking nEVR's release...".into()));
-    let r = offered(cancel)?;
-    let v = r.version.clone();
-    let have = quest_install::installed();
-    // Echo VR in another profile only isn't this release in the main profile: it goes, and
-    // the release comes into the main profile.
-    let current = !reinstall
-        && have
-            .as_ref()
-            .is_some_and(|i| i.in_main() && is_release(i, &r, quest_install::installed_sha));
-
-    if !current {
-        let apk = staging().join(format!("nevr-runtime-v{v}-quest.apk"));
-        if !download::sha256_matches(&apk, &r.apk.sha256) {
-            on(Step::Status(format!("Downloading Echo VR (nEVR {v})...")));
-            std::fs::create_dir_all(staging())?;
-            r.apk
-                .download(&apk, cancel, &mut |f| on(Step::Percent(f)))
-                .map_err(nevr_release::Refused::into_error)?;
-        }
-        let settings = staging().join("quest-settings");
-        let mut way = route(have.as_ref(), reinstall);
-        if way == Route::InPlace {
-            on(Step::Status(format!("Updating to nEVR {v}...")));
-            match quest_install::install_apk(&apk) {
-                ApkInstall::Done => {}
-                why => {
-                    tracing::warn!(
-                        "Quest: the update in place didn't go through ({why:?}); reinstalling"
-                    );
-                    on(Step::Status(
-                        "The update didn't go through. Reinstalling, your settings are kept..."
-                            .into(),
-                    ));
-                    way = Route::Clean;
-                }
-            }
-        }
-        if way == Route::Clean {
-            on(Step::Status("Keeping your Echo VR settings...".into()));
-            // An Err stops here, before anything is uninstalled.
-            quest_install::save_settings(&settings)?;
-            on(Step::Status(format!("Reinstalling nEVR {v}...")));
-            quest_install::uninstall()?;
-        }
-        if way != Route::InPlace {
-            on(Step::Status("Installing Echo VR on your Quest...".into()));
-            match quest_install::install_apk(&apk) {
-                ApkInstall::Done => {}
-                ApkInstall::Failed(why) => bail_refused(&why)?,
-                ApkInstall::Newer => bail_refused(&format!(
-                    "A newer Echo VR than nEVR {v} is still on it and couldn't be taken off."
-                ))?,
-                ApkInstall::OtherSigner => {
-                    bail_refused("Another Echo VR build is still on it and couldn't be taken off.")?
-                }
-            }
-            // The copy stays until it is back on the headset: a failed install above keeps it
-            // for the next one.
-            if settings.is_dir() {
-                on(Step::Status("Putting your Echo VR settings back...".into()));
-                if quest_install::restore_settings(&settings) {
-                    let _ = std::fs::remove_dir_all(&settings);
-                } else {
-                    tracing::warn!(
-                        "Quest: settings not put back; a copy is in {}",
-                        settings.display()
-                    );
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&apk);
-    }
-
-    on(Step::Status("Checking the game data...".into()));
-    if !quest_install::data_present(&r.data.contents) {
-        on(Step::Status("Downloading the game data...".into()));
-        let zip = fetch_data(&r, cancel, on)?;
-        quest_install::push_data(&zip, &mut |s| on(Step::Status(s)))?;
-        let _ = std::fs::remove_file(&zip);
-        if !quest_install::data_present(&r.data.contents) {
-            bail!("The game data didn't arrive complete on your Quest. Please try again.");
-        }
-    }
-    quest_install::grant_permissions();
-
-    // What the headset reports now has to be what nEVR's manifest names, in the main profile.
-    let now = quest_install::installed().filter(quest_install::Installed::in_main);
-    if now.as_ref().and_then(|i| i.version_code) != Some(r.version_code) {
-        bail!(
-            "Your Quest doesn't report nEVR {v} after the install (versionCode {:?}). Please try again.",
-            now.and_then(|i| i.version_code)
-        );
-    }
-    // A headset on USB is let go of; one over the network stays connected.
-    let network = adb::last_selection()
-        .serial
-        .is_some_and(|s| super::quest_net::is_network_serial(&s));
-    if !network {
-        adb::exec(&["kill-server"]);
-    }
-    Ok(if current {
-        Outcome::UpToDate(v)
-    } else {
-        Outcome::Installed(v)
-    })
-}
-
-/// An APK the headset refused for a reason of its own.
-fn bail_refused(why: &str) -> Result<()> {
-    Err(UiError::new(
-        "Install Failed",
-        format!("Your Quest refused the APK:\n{why}"),
-    )
-    .into())
-}
-
-/// The game data nEVR's manifest names (from its release folder), checked against its sha256.
-fn fetch_data(r: &QuestRelease, cancel: &AtomicBool, on: &mut dyn FnMut(Step)) -> Result<PathBuf> {
-    let job = download::Job {
-        url: r.data.url.clone(),
-        dir: staging(),
-        filename: DATA_ZIP.into(),
-        use_mirror: false,
-        extract: false,
-        sha256: Some(r.data.sha256.clone()),
-    };
-    let file = download::run(&job, cancel, &mut |p| match p {
-        Progress::Percent(v) => on(Step::Percent(v)),
-        Progress::Status(s) => on(Step::Status(s)),
-        _ => {}
-    })?;
-    on(Step::Status("Verifying the download...".into()));
-    if !download::sha256_matches(&file, &r.data.sha256) {
-        let _ = std::fs::remove_file(&file);
-        bail!("The downloaded game data is corrupt (checksum mismatch). Please try again.");
-    }
-    Ok(file)
-}
+/// Shown where Quest installation or updates used to be offered.
+pub const INSTALL_UNAVAILABLE: &str =
+    "Quest installation is temporarily unavailable (coming soon). You can still connect your Quest to launch Echo VR if it is already installed or pull game logs.";
 
 /// A profile on the headset, and whether Echo VR is installed in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +24,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The main profile: the one Echo VR is installed into.
+    /// The main profile: the one Echo VR runs in.
     pub fn is_main(&self) -> bool {
         self.id == MAIN_USER
     }
@@ -289,13 +41,6 @@ pub struct QuestInfo {
     pub current_profile: Option<u32>,
     /// The installed APK's versionCode.
     pub version_code: Option<u64>,
-    /// The nEVR release the installed APK is, when it is one.
-    pub nevr: Option<String>,
-    /// The release the followed channel offers, and its versionCode.
-    pub offered: Option<(String, u64)>,
-    /// nEVR's channels and the release each has now (`None`: no Quest release there), when
-    /// its manifest was read.
-    pub channels: Vec<(NevrChannel, Option<String>)>,
     /// Its Wi-Fi address, when it was read over USB.
     pub wifi_ip: Option<std::net::Ipv4Addr>,
     /// ADB reaches it over the network rather than USB.
@@ -307,38 +52,16 @@ impl QuestInfo {
         if let (false, Some(p)) = (self.installed, self.elsewhere()) {
             return format!("Echo VR is only in the profile \"{}\"", p.name);
         }
-        match (self.installed, &self.nevr) {
-            (false, _) => "Echo VR is not installed on this Quest".into(),
-            (true, Some(v)) => format!("nEVR {v}"),
-            (true, None) => "Echo VR (another build)".into(),
+        if self.installed {
+            "Echo VR (installed)".into()
+        } else {
+            "Echo VR is not installed on this Quest".into()
         }
-    }
-
-    /// The main profile's name, when the headset said.
-    pub fn main_profile(&self) -> Option<&str> {
-        self.profiles
-            .iter()
-            .find(|p| p.is_main())
-            .map(|p| p.name.as_str())
     }
 
     /// A profile other than the main one with Echo VR in it.
     pub fn elsewhere(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.echo && !p.is_main())
-    }
-
-    /// The release to update to, when Echo VR is installed and is another build or an older
-    /// nEVR. A newer one isn't taken back to an older channel's release (Reinstall does that).
-    pub fn update_offered(&self) -> Option<&str> {
-        match &self.offered {
-            Some((v, code))
-                if self.installed
-                    && (self.nevr.is_none() || self.version_code.is_none_or(|c| c < *code)) =>
-            {
-                Some(v.as_str())
-            }
-            _ => None,
-        }
     }
 }
 
@@ -368,31 +91,12 @@ pub fn info() -> Result<QuestInfo> {
         })
         .collect();
     profiles.sort_by_key(|p| !p.is_main());
-    let (offered, channels) = match offer(&AtomicBool::new(false)) {
-        Ok(o) => (
-            o.release.ok().map(|r| (r.version, r.version_code)),
-            NevrChannel::ALL
-                .into_iter()
-                .map(|c| {
-                    let v = o.channels.iter().find(|(n, _)| n == c.name());
-                    (c, v.and_then(|(_, v)| v.clone()))
-                })
-                .collect(),
-        ),
-        Err(e) => {
-            tracing::info!("Quest: no release offer read: {e:#}");
-            (None, Vec::new())
-        }
-    };
     Ok(QuestInfo {
         device,
         installed: have.as_ref().is_some_and(quest_install::Installed::in_main),
         profiles,
         current_profile: quest_install::current_user(),
         version_code,
-        nevr: version_code.and_then(nevr_release::quest_version_of),
-        offered,
-        channels,
         wifi_ip: super::quest_net::ip_over_usb(),
         over_network,
     })
@@ -430,8 +134,6 @@ pub fn launch() -> Result<()> {
         )
         .into());
     }
-    // nEVR's build lists its activity as Quest apps do (category INFO), older builds as a
-    // launcher's.
     let component = [
         "android.intent.category.LAUNCHER",
         "android.intent.category.INFO",
@@ -464,33 +166,28 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-/// Where Echo VR and nEVR keep their logs on the headset, and the folder each one's are
-/// saved in. nEVR has moved its own between builds (6.12 writes `nevr-sentinel.log` and
-/// `nevr-crashes/` into the app's `Android/data` folder, 6.14 wrote them into
-/// `Android/media`), so its logs are looked for by name in every place it has used.
-fn log_roots() -> [(String, &'static str); 5] {
+/// Where Echo VR keeps its logs on the headset, and the folder each one's are saved in.
+fn log_roots() -> [(String, &'static str); 4] {
     [
         ("/sdcard/r14logs".into(), "r14logs"),
         (format!("/sdcard/Android/data/{PACKAGE}/files"), "data"),
         (format!("/sdcard/Android/media/{PACKAGE}"), "media"),
         ("/sdcard/readyatdawn".into(), "readyatdawn"),
-        // Where nEVR's crash records go when it can't write the others.
-        ("/data/local/tmp/nevr-crashes".into(), "tmp-crashes"),
     ]
 }
 
-/// Folders the search doesn't go into: the game data, not logs.
-const NOT_LOGS: [&str; 3] = ["_data", "RAD", "_temp"];
+/// Folders the search doesn't go into: game data, temp files, or retired nEVR crash dirs.
+const NOT_LOGS: [&str; 4] = ["_data", "RAD", "_temp", "nevr-crashes"];
 
-/// Pure: whether the headset's file `name` is a log to save: a log as Upload logs takes
-/// them, or the address map nEVR writes beside a crash dump. Never nEVR's sign-in
-/// (`device_login.txt`), the player value beside the game's logcat capture (`user.txt`),
-/// nor a crash dump itself (it can hold sign-in tokens).
+/// Pure: whether the headset's file `name` is an Echo VR log to save. Never sign-in files
+/// (`device_login.txt`), player data (`user.txt`), crash dumps (`.dmp`), or retired nEVR
+/// logs (`nevr-*`).
 pub fn is_quest_log(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     !matches!(n.as_str(), "device_login.txt" | "user.txt")
+        && !n.starts_with("nevr-")
         && !n.ends_with(".dmp")
-        && (crate::core::logs::is_log(&n) || n.ends_with(".dmp.maps"))
+        && crate::core::logs::is_log(&n)
 }
 
 /// Pure: the logs in `find`'s `listing` of [`log_roots`], by the folder each goes into
@@ -542,9 +239,9 @@ pub fn logs_folder(at: time::OffsetDateTime) -> PathBuf {
     paths::log_dir().join("quest").join(name)
 }
 
-/// Saves Echo VR's and nEVR's logs of the last two weeks from the headset into a new
-/// folder beside the launcher's logs, with their times, and returns it. Only logs leave
-/// the headset (see [`is_quest_log`]).
+/// Saves Echo VR's logs of the last two weeks from the headset into a new folder beside the
+/// launcher's logs, with their times, and returns it. Only logs leave the headset (see
+/// [`is_quest_log`]).
 pub fn pull_logs() -> Result<PathBuf> {
     ready()?;
     let roots: Vec<String> = log_roots().into_iter().map(|(r, _)| r).collect();
@@ -587,17 +284,15 @@ mod tests {
     #[test]
     fn only_logs_leave_the_headset() {
         for keep in [
-            "nevr-sentinel.log",
-            "nevr-sentinel.1793471728040.log",
-            "nevr-sentinel.session-1793471728040.log",
             "afklog.0.txt",
             "assetpatch.log",
             "[r14(client)]-[11-01-2026]_[11-42-47]_10549.log",
-            "6f1c-22.dmp.maps",
         ] {
             assert!(is_quest_log(keep), "{keep}");
         }
         for drop in [
+            "nevr-sentinel.log",
+            "nevr-sentinel.1793471728040.log",
             "device_login.txt",
             "DEVICE_LOGIN.TXT",
             "user.txt",
@@ -607,6 +302,7 @@ mod tests {
             "afklog.on",
             "ffr.off",
             "6f1c-22.dmp",
+            "6f1c-22.dmp.maps",
             "2dfe2e7610506f03",
         ] {
             assert!(!is_quest_log(drop), "{drop}");
@@ -647,11 +343,8 @@ mod tests {
                     "[r14(client)]-[10-31-2026]_[19-43-05]_14427.log",
                 ],
             ),
-            ("data", vec!["nevr-sentinel.log"]),
-            ("data/nevr-crashes", vec!["c1.dmp.maps"]),
             ("media/files/afk", vec!["afklog.0.txt"]),
             ("media/asset_patches", vec!["assetpatch.log"]),
-            ("media/files", vec!["nevr-sentinel.session-1.log"]),
         ];
         let want: Vec<(String, Vec<String>)> = want
             .into_iter()
@@ -679,42 +372,6 @@ mod tests {
     }
 
     #[test]
-    fn version_label_and_offer() {
-        let mut i = QuestInfo::default();
-        assert!(i.version_label().contains("not installed"));
-        i.offered = Some(("6.2.0".into(), 60200999));
-        assert_eq!(i.update_offered(), None);
-        i.installed = true;
-        assert_eq!(i.version_label(), "Echo VR (another build)");
-        assert_eq!(i.update_offered(), Some("6.2.0"));
-        (i.version_code, i.nevr) = (Some(60100999), Some("6.1.0".into()));
-        assert_eq!(i.version_label(), "nEVR 6.1.0");
-        assert_eq!(i.update_offered(), Some("6.2.0"));
-        i.version_code = Some(60200999);
-        assert_eq!(i.update_offered(), None);
-        // Beta's newer build stays when Stable is older.
-        (i.version_code, i.nevr) = (Some(60300999), Some("6.3.0".into()));
-        assert_eq!(i.update_offered(), None);
-    }
-
-    #[test]
-    fn an_update_goes_on_in_place() {
-        let mut i = quest_install::Installed {
-            path: "/data/app/base.apk".into(),
-            version_code: Some(60100999),
-            users: vec![MAIN_USER],
-        };
-        assert_eq!(route(None, false), Route::Fresh);
-        assert_eq!(route(None, true), Route::Fresh);
-        assert_eq!(route(Some(&i), false), Route::InPlace);
-        assert_eq!(route(Some(&i), true), Route::Clean);
-        i.users = vec![10];
-        assert_eq!(route(Some(&i), false), Route::Clean);
-        i.users = vec![MAIN_USER, 10];
-        assert_eq!(route(Some(&i), false), Route::InPlace);
-    }
-
-    #[test]
     fn echo_in_another_profile_only_is_named() {
         let mut i = QuestInfo {
             profiles: vec![
@@ -731,43 +388,11 @@ mod tests {
             ],
             ..QuestInfo::default()
         };
-        assert_eq!(i.main_profile(), Some("Main"));
         assert_eq!(
             i.version_label(),
             "Echo VR is only in the profile \"Second\""
         );
         i.installed = true;
-        i.nevr = Some("6.12.0".into());
-        assert_eq!(i.version_label(), "nEVR 6.12.0");
-    }
-
-    #[test]
-    fn the_release_is_installed_only_with_its_code_and_bytes() {
-        let r = QuestRelease {
-            version: "6.2.0".into(),
-            apk: nevr_release::Artifact {
-                url: String::new(),
-                sha256: "a".repeat(64),
-                size: 1,
-            },
-            version_code: 60200999,
-            signer_cert_sha256: String::new(),
-            data: nevr_release::GameData {
-                url: String::new(),
-                sha256: String::new(),
-                size: 0,
-                contents: Vec::new(),
-            },
-        };
-        let mut i = quest_install::Installed {
-            path: "/data/app/base.apk".into(),
-            version_code: Some(60200999),
-            users: vec![MAIN_USER],
-        };
-        assert!(is_release(&i, &r, |_| Some("a".repeat(64))));
-        assert!(!is_release(&i, &r, |_| Some("b".repeat(64))));
-        assert!(!is_release(&i, &r, |_| None));
-        i.version_code = Some(4987566);
-        assert!(!is_release(&i, &r, |_| panic!("no hash for another code")));
+        assert_eq!(i.version_label(), "Echo VR (installed)");
     }
 }

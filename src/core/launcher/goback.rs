@@ -1,5 +1,5 @@
 //! Going back to the version before an update, part by part, when an update breaks
-//! something: the launcher, a version's game update (nEVR), a mod, a plugin.
+//! something: the launcher, a version's game update, a mod, a plugin.
 //!
 //! Each update keeps what it replaced (the game update in `_local/previous-update/`, a mod
 //! in `_local/previous-mods/`, a plugin as `.<id>.previous`), so going back right after an
@@ -78,7 +78,7 @@ impl Part {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WayBack {
     pub part: Part,
-    /// What it's called ("Launcher", "nEVR runtime (Echo VR)", "NvrGpuRating", ...).
+    /// What it's called ("Launcher", "Game update (Echo VR)", "NvrGpuRating", ...).
     pub name: String,
     /// The version it has now, and the one before (shown).
     pub now: String,
@@ -99,21 +99,9 @@ pub fn held(holds: &BTreeMap<String, String>, part: &Part, found: &str) -> bool 
         .is_some_and(|h| h.eq_ignore_ascii_case(found))
 }
 
-/// What a version's game update is called: nEVR's version when it changed, else "the
-/// update".
-fn game_labels(p: &crate::core::pc_update::Previous) -> (String, String) {
-    match (&p.nevr_to, &p.nevr_from) {
-        (Some(to), Some(from)) if to != from => (
-            format!("nEVR {}", short(to)),
-            format!("nEVR {}", short(from)),
-        ),
-        _ => ("this update".into(), "the files before it".into()),
-    }
-}
-
-/// `5.2.1+3.abc` → `5.2.1`.
-fn short(v: &str) -> &str {
-    v.split(['+', '-']).next().unwrap_or(v)
+/// What a version's game update is called.
+fn game_labels(_p: &crate::core::pc_update::Previous) -> (String, String) {
+    ("this update".into(), "the files before it".into())
 }
 
 /// Every way back there is now (file I/O and network: on a worker).
@@ -649,8 +637,8 @@ mod tests {
                 Part::Game {
                     version: "pc-latest".into(),
                 },
-                "nEVR 5.2.1",
-                "nEVR 4.1.0",
+                "the update of 2026-10-19",
+                "the update of 2026-10-11",
             ),
             way(
                 Part::Game {

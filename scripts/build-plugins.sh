@@ -6,7 +6,7 @@
 # Usage: scripts/build-plugins.sh [plugin ...]   (default: all)
 set -euo pipefail
 cd "$(dirname "$0")/../plugins"
-all=(example event-lobbies controllers game-server server-host)
+all=(example event-lobbies controllers game-server rust-server-host)
 names=("${@:-${all[@]}}")
 for n in "${names[@]}"; do
   crate=${n//-/_}

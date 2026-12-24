@@ -21,21 +21,6 @@
       "required": true
     },
     {
-      "id": "xmlhttp-fix",
-      "name": "XMLHTTP Fix",
-      "summary": "Only for nEVR 4.0.0: gives Echo VR the system's XMLHTTP again, whose stand-in crashes the game in windowed mode. nEVR 4.0.1 does this itself, and its update removes this plugin.",
-      "author": "marshmallow-mia",
-      "version": "1.0.0",
-      "file": "NvrXmlHttpFix.dll",
-      "api": 5,
-      "capabilities": [
-        "network",
-        "hooks-engine"
-      ],
-      "shipped": true,
-      "required": true
-    },
-    {
       "id": "gpu-rating",
       "name": "GPU Rating",
       "summary": "Tells the game your GPU's speed where Proton can't, so it starts on the graphics preset Windows would pick instead of Low (always on: it changes nothing where the driver answers itself).",
