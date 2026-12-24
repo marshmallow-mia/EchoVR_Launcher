@@ -1,13 +1,14 @@
 //! EchoVRCE (echovrce.com), the community's game service: signing the launcher in to your
 //! account, keeping that session renewed, and reading the account.
 //!
-//! * Sign in: with Discord on echovrce.com's own login page, in the launcher's web view
-//!   (Windows, macOS), which hands the session over; or with your Discord ID and EchoVRCE
-//!   password ([`password_sign_in`]). Tokens can also be pasted.
+//! * Sign in: the launcher asks for a code, you approve it on `echovrce.com/login/device`
+//!   (opened with the code filled in), and the launcher picks the session up ([`poll`]). Or
+//!   with Discord on echovrce.com's own login page in the launcher's web view (Windows,
+//!   macOS), which hands the session over; or with your Discord ID and EchoVRCE password
+//!   ([`password_sign_in`]). Tokens can also be pasted.
 //! * The token is renewed before it runs out; the refresh token rotates every time. Only
 //!   the launcher renews it: the site inside the window gets the token alone.
-//! * The calls go through echovrce.com's own API address, as the site's do, and need no key
-//!   (since EchoVRCE's new servers of December 2026, which dropped the sign-in with a code).
+//! * The calls need no API key (since EchoVRCE's new servers of December 2026).
 //! * The session is kept in the Windows Credential Manager (on macOS and Linux in a file
 //!   only the user can read) and never logged.
 //! * Sessions run out by EchoVRCE's clock, not the computer's ([`now`]): a computer clock
@@ -31,6 +32,8 @@ pub const WEB: &str = "https://echovrce.com";
 const API: &str = "https://echovrce.com/nk/v2";
 /// Signs in with a Discord ID and password, or renews a session with its refresh token.
 const PASSWORD_URL: &str = "https://g.echovrce.com/v2/rpc/account/authenticate/password?unwrap";
+/// Sign-in codes: asking for one, whether it was approved, and renewing its session.
+const DEVICE_URL: &str = "https://g.echovrce.com/v2/rpc/device/auth";
 /// Renew the session when it has less than this left.
 pub const MARGIN: Duration = Duration::from_secs(300);
 /// How long one call may take.
@@ -314,6 +317,114 @@ fn tokens_in(body: &Value) -> Option<Tokens> {
     })
 }
 
+// ---- signing in with a code ----
+
+/// A sign-in code to approve on echovrce.com.
+#[derive(Debug, Clone)]
+pub struct DeviceCode {
+    pub code: String,
+    /// How long it can be approved for.
+    pub expires_in: Duration,
+}
+
+/// Asks for a sign-in code.
+pub fn request_code() -> Result<DeviceCode> {
+    let (status, body) = device("request", &json!({}))?;
+    if unavailable_status(status) {
+        return Err(unavailable(status, &body));
+    }
+    let code = body.get("code").and_then(Value::as_str);
+    let Some(code) = code.filter(|_| status == 200) else {
+        bail!(
+            "EchoVRCE didn't give a sign-in code ({status}: {}).",
+            message(&body)
+        );
+    };
+    let left = body.get("expires_in").and_then(Value::as_u64);
+    Ok(DeviceCode {
+        code: code.to_string(),
+        expires_in: Duration::from_secs(left.unwrap_or(300)),
+    })
+}
+
+/// One of the calls about codes: `request` or `poll`.
+fn device(name: &str, body: &Value) -> Result<(u16, Value)> {
+    call(
+        reqwest::Method::POST,
+        &format!("{DEVICE_URL}/{name}?unwrap"),
+        Some(body),
+        None,
+    )
+}
+
+/// The page that approves `code`, with it filled in.
+pub fn approve_url(code: &str) -> String {
+    let plain: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("{WEB}/login/device?code={plain}")
+}
+
+/// What polling a device code found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Poll {
+    /// Not approved yet.
+    Pending,
+    Approved(Tokens),
+}
+
+/// Whether `code` was approved, and the session it gave.
+pub fn poll(code: &str) -> Result<Poll> {
+    let (status, body) = device("poll", &json!({ "code": code }))?;
+    poll_answer(status, &body)
+}
+
+/// Pure: what an answer to a poll means. EchoVRCE not answering ([`Unavailable`]) isn't
+/// the code's fault: the caller asks again.
+fn poll_answer(status: u16, body: &Value) -> Result<Poll> {
+    match (status, tokens_in(body)) {
+        (200, Some(t)) => Ok(Poll::Approved(t)),
+        (200, None) if body.get("status").and_then(Value::as_str) == Some("pending") => {
+            Ok(Poll::Pending)
+        }
+        (s, _) if unavailable_status(s) => Err(unavailable(s, body)),
+        (200, None) if body.get("status").and_then(Value::as_str) == Some("expired") => {
+            bail!("The sign-in code ran out. Try again.")
+        }
+        _ => bail!(
+            "The sign-in code didn't work ({status}: {}). Try again.",
+            message(body)
+        ),
+    }
+}
+
+/// Links another session to the account of `token`: the launcher approves the code itself.
+/// It is renewed on its own, so whoever gets it never signs the launcher out.
+pub fn link_device(token: &str) -> Result<Tokens> {
+    let code = request_code()?;
+    // Approving is only open at the site's own address.
+    let (status, body) = call(
+        reqwest::Method::POST,
+        &format!("{API}/rpc/device/auth/verify?unwrap"),
+        Some(&json!({ "code": code.code })),
+        Some(&format!("Bearer {token}")),
+    )?;
+    match status {
+        200 => {}
+        401 => return Err(SignedOut.into()),
+        s if unavailable_status(s) => return Err(unavailable(s, &body)),
+        _ => bail!(
+            "EchoVRCE didn't approve the linked session ({status}: {}).",
+            message(&body)
+        ),
+    }
+    for _ in 0..10 {
+        if let Poll::Approved(t) = poll(&code.code)? {
+            return Ok(t);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    bail!("EchoVRCE didn't hand over the linked session. Try again.")
+}
+
 // ---- signing in with a password ----
 
 /// Pure: a Discord user ID as it is typed or pasted, or `None` when it can't be one.
@@ -412,33 +523,34 @@ pub fn site_renew_script(token: &str) -> String {
 
 // ---- keeping the session ----
 
-/// Renews the session with `refresh_token`: where the site renews its own, else (when that
-/// isn't answering, or isn't there) at the game service. Only a refused refresh token means
-/// signing in again (`SignedOut`): a server that is down or moved doesn't end the session.
+/// Renews the session with `refresh_token`. A code's session, the site's and a password's
+/// are each renewed by a call of their own, and a token doesn't say which it is: each call
+/// is tried. Only when all refuse it is signing in again the way on (`SignedOut`): a server
+/// that is down or moved doesn't end the session.
 pub fn refresh(refresh_token: &str) -> Result<Tokens> {
+    let body = json!({ "refresh_token": refresh_token });
     let attempts = [
+        (format!("{DEVICE_URL}/refresh?unwrap"), body.clone()),
         (
             format!("{API}/account/session/refresh"),
             json!({ "token": refresh_token }),
         ),
-        (
-            PASSWORD_URL.to_string(),
-            json!({ "refresh_token": refresh_token }),
-        ),
+        (PASSWORD_URL.to_string(), body),
     ];
-    let mut last = None;
+    let mut unanswered = None;
     for (url, body) in attempts {
         let answer = call(reqwest::Method::POST, &url, Some(&body), None)
             .and_then(|(status, answer)| renewal_answer(status, &answer, refresh_token));
         match answer {
-            Err(e) if !is_signed_out(&e) => {
+            Ok(t) => return Ok(t),
+            Err(e) if is_signed_out(&e) => {}
+            Err(e) => {
                 tracing::info!("echovrce: renewing the session: {e:#}");
-                last.get_or_insert(e);
+                unanswered.get_or_insert(e);
             }
-            done => return done,
         }
     }
-    Err(last.unwrap_or_else(|| anyhow!(Unavailable("EchoVRCE didn't renew the session".into()))))
+    Err(unanswered.unwrap_or_else(|| SignedOut.into()))
 }
 
 /// Pure: what the answer to a renewal with `refresh_token` means.
@@ -675,6 +787,48 @@ pub mod store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A poll that EchoVRCE doesn't answer is asked again; a refused code isn't.
+    #[test]
+    fn poll_answers() {
+        let pending = json!({ "status": "pending" });
+        assert_eq!(poll_answer(200, &pending).unwrap(), Poll::Pending);
+        let expired = json!({ "status": "expired" });
+        assert!(poll_answer(200, &expired)
+            .unwrap_err()
+            .to_string()
+            .contains("ran out"));
+        let approved = json!({ "token": "t", "refresh_token": "r" });
+        assert!(matches!(
+            poll_answer(200, &approved).unwrap(),
+            Poll::Approved(_)
+        ));
+        for status in [502, 503, 500, 429] {
+            let e = poll_answer(status, &Value::Null).unwrap_err();
+            assert!(is_unavailable(&e), "{status}");
+            assert_eq!(
+                e.to_string(),
+                format!("EchoVRCE isn't answering right now ({status})")
+            );
+        }
+        let e = poll_answer(503, &json!({ "message": "maintenance" })).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "EchoVRCE isn't answering right now (503: maintenance)"
+        );
+        for status in [400, 404, 410] {
+            let e = poll_answer(status, &json!({ "message": "expired" })).unwrap_err();
+            assert!(!is_unavailable(&e), "{status}");
+        }
+    }
+
+    #[test]
+    fn approval_link_has_the_code() {
+        assert_eq!(
+            approve_url("C6N4-QX7Z"),
+            "https://echovrce.com/login/device?code=C6N4QX7Z"
+        );
+    }
 
     /// Only a refused refresh token ends the session: a server that is down, or a route
     /// that isn't there (EchoVRCE's move of December 2026), keeps it.

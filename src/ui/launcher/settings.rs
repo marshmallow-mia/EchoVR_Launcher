@@ -1532,7 +1532,7 @@ fn dev_code_column(d: &mut Dashboard, k: &mut Kit, ctx: &egui::Context, x: f32, 
             // The card closes: signing in goes on on the EchoVRCE page behind it.
             d.overlay = None;
             d.page = super::Page::EchoVrce;
-            super::echovrce::start_sign_in(d);
+            super::echovrce::start_sign_in(d, ctx);
         }
         if k.button(
             &format!("dev-code-remove-{i}"),

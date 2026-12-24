@@ -704,6 +704,8 @@ pub enum SnapVariant {
     SettingsLinks,
     /// EchoVRCE: signed in.
     VrceSignedIn,
+    /// EchoVRCE: waiting for the sign-in code to be approved.
+    VrceSigning,
     /// EchoVRCE: the card for a Discord ID and password.
     VrcePassword,
     /// EchoVRCE: the site's login in the window.
@@ -2305,6 +2307,7 @@ impl Dashboard {
                     });
                 }
             }
+            Some(SnapVariant::VrceSigning) => self.vrce.demo_code(),
             Some(SnapVariant::VrcePassword) => {
                 self.overlay = Some(setup::Overlay::VrcePassword {
                     id: "100000000000000001".into(),

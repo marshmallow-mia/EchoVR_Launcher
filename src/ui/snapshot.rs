@@ -241,6 +241,7 @@ pub fn shots() -> Vec<Shot> {
             Page::EchoVrce,
             SnapVariant::VrceSignedIn,
         ),
+        ("echovrce_signing", Page::EchoVrce, SnapVariant::VrceSigning),
         (
             "echovrce_password",
             Page::EchoVrce,
