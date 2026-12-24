@@ -34,3 +34,12 @@ https://github.com/ralfbiedert/openh264-rs
 ------------------------------------------------------------------------------
 Licensed under the BSD 2-Clause License, with the same conditions and disclaimer
 as OpenH264 above.
+
+EVR-Runtime (the launcher installs it into Echo VR)
+https://github.com/echo-vrce/EVR-Runtime
+------------------------------------------------------------------------------
+Copyright 2026 heisthecat31 and the EVR-Runtime contributors
+
+Uses code from EVR-Runtime (https://github.com/echo-vrce/EVR-Runtime) by
+heisthecat31 and contributors, licensed under the Apache License 2.0 with the
+EVR-Runtime Credit Condition.

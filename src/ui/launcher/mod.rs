@@ -91,6 +91,23 @@ pub const CREDITS: &[Credit] = &[
         credits: "",
     },
     Credit {
+        name: "EVR-Runtime",
+        by: "heisthecat31 and contributors",
+        what:
+            "Echo VR's community features and fixes inside the game, updated from its UPDATES menu.",
+        licence: "Apache-2.0 with the EVR-Runtime Credit Condition",
+        url: "https://github.com/echo-vrce/EVR-Runtime",
+        credits: "",
+    },
+    Credit {
+        name: "Echo-RS",
+        by: "he_is_the_cat",
+        what: "The game server the Server host runs.",
+        licence: "MIT, parts Apache-2.0",
+        url: "https://github.com/echo-vrce/Echo-RS",
+        credits: "",
+    },
+    Credit {
         name: "EchoVRCE",
         by: "the EchoVRCE team",
         what: "The community servers, accounts and matchmaking Echo VR plays on.",

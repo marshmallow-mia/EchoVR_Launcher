@@ -19,7 +19,7 @@ Help and news are on the [Echo VR Lounge Discord](https://discord.com/invite/ech
 | | |
 |---|---|
 | ![Play](docs/screenshots/01-play.jpg) **Play**: PLAY, the news, who's online, invites and friends to join | ![Install](docs/screenshots/02-install.jpg) **Install**: the live build and the event builds, your library |
-| ![Mods](docs/screenshots/03-mods.jpg) **Mods**: nEVR, the mods you have and more to get | ![Mod settings](docs/screenshots/04-mod-settings.jpg) **A mod's settings**, drawn from its own description |
+| ![Mods](docs/screenshots/03-mods.jpg) **Mods**: EVR-Runtime, the mods you have and more to get | ![Mod settings](docs/screenshots/04-mod-settings.jpg) **A mod's settings**, drawn from its own description |
 | ![Servers](docs/screenshots/05-servers.jpg) **Servers**: the live matches, your match, party and friends | ![EchoVRCE](docs/screenshots/06-echovrce.jpg) **EchoVRCE**: echovrce.com inside the launcher, signed in |
 | ![Friends](docs/screenshots/07-friends.jpg) **Friends**: requests, finding players, who you played with | ![Plugins](docs/screenshots/08-plugins.jpg) **Plugins**: apps inside the launcher, each with its own tab |
 | ![Event lobbies](docs/screenshots/09-event-lobbies.jpg) **Event lobbies** (a plugin): public matches, join by id, request a server | ![Settings](docs/screenshots/10-settings.jpg) **Settings**: how you play, launch options, storage, the launcher |
@@ -106,8 +106,8 @@ offers the EchoXR routes instead.
 
 ## Antivirus
 
-The live build loads nEVR (`bin\win10\BugSplat64.dll`, from 5.8.1 on with its runtime
-`nevr-runtime.dll`, which newer releases load from `%LOCALAPPDATA%\nevr\echovr`) at its start, and Windows only says
+The live build loads EVR-Runtime (`bin\win10\hid.dll`) and EchoLoader 2
+(`bin\win10\BugSplat64.dll`) at its start, and Windows only says
 "unable to start correctly" (0xc0000135, 0xc0000022, 0xc0000043) when antivirus removed or
 blocked it. The launcher checks the files before PLAY and right after an update puts them in
 place, and reads those codes when a start ends. It then says so and offers **Allow and
@@ -121,7 +121,7 @@ Windows Security**.
 ([EchoXR Hands](https://github.com/EchoTools/EchoXR-Hands) by heisthecat31 and
 marshmallow-mia). It needs EchoXR (getting it turns EchoXR on): its OpenXR layer reads your
 fingers from the runtime's hand tracking in Echo VR's own session, so it plays on SteamVR and
-on WiVRn. The launcher puts its nEVR plugin into the game's `plugins` folder and enables the
+on WiVRn. The launcher puts its plugin into the game's `plugins` folder and enables the
 layer for each start: on Windows through `XR_API_LAYER_PATH` and `XR_ENABLE_API_LAYERS`, on
 Linux as an implicit layer in the Wine prefix's registry (since 0.12.1; the variables would
 reach the Linux OpenXR loader behind wineopenxr too, which refused VR with them). Finger sharing starts
@@ -157,28 +157,20 @@ sandbox, so use WiVRn there, or Steam from your distribution's packages.
 
 ## Mods
 
-The **Mods** page shows the selected PC version's mod loader
-([nEVR runtime](https://github.com/EchoTools/nevr-runtime), the game's `BugSplat64.dll`,
-which also brings Discord sign-in, friends and parties into the game) and what it loaded
-at the last start, lets you turn plugins and asset patches on or off, set a plugin's
-arguments, start without mods, and install mods from the catalogue on release.echovr.de or a
-DLL of your own. **Installed mods** lists only what is installed; **More mods** offers the
-rest (the catalogue's optional plugins, EchoXR Hands and, on Windows, EchoXR) with **Get**. The launcher keeps its choices in its own files and sets them in nEVR's
-`config.yaml` before every start, so updates and Verify never undo them. The file is
-yours: the launcher sets only the plugins, and the server while you play on another one.
-Everything else you put in it stays, and so does the sign-in beside it.
-Signed in with EchoVRCE, the launcher also signs the game in, so it doesn't ask in the
-browser. See
-[docs/launcher/mods.md](docs/launcher/mods.md).
+Echo VR runs with [EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime): PLAY puts it into
+the game once, and from then on it updates itself from the game's UPDATES menu. EchoLoader 2
+loads the mods beside it. The first start of launcher 0.14.0 removes nEVR from your
+installs; its `config.yaml` is kept as `config.nevr.yaml`.
 
-Only verified plugins load: the community update's and the catalogue's. A DLL of your own
-(or one put into the plugins folder by hand) loads once local plugins are on in that
-version's loader config (`x-local-plugins: true` in `_local/config.yaml`); writing a plugin
-and loading it is in [docs/plugins/local-plugins.md](docs/plugins/local-plugins.md).
+The **Mods** page shows what is loaded, turns plugins and asset patches on or off, sets a
+plugin's arguments, starts without mods, and installs mods from the catalogue on
+release.echovr.de or a DLL of your own. **Installed mods** lists only what is installed;
+**More mods** offers the rest (the catalogue's optional plugins, EchoXR Hands and, on
+Windows, EchoXR) with **Get**. Only verified plugins load, the community update's and the
+catalogue's, until you allow your own DLLs on that page.
 
 **Content packs** are mods that bring game data as well as plugins (EchoCombat: new gear and
-scripts). One install, one switch; nothing in the game's own files changes, and they need
-nEVR's early load pass (nEVR 4.1.0 or newer). A pack that changes gameplay plays on
+scripts). One install, one switch; nothing in the game's own files changes. A pack that changes gameplay plays on
 servers of its own: Settings → Launch options → **EchoCombat server** sets one, and while
 the pack is on the game signs in and finds matches there. See
 [docs/launcher/mods.md](docs/launcher/mods.md#content-packs).
@@ -249,6 +241,12 @@ two made-up versions (nothing is saved).
 
 How to test, commit and release a change: [AGENTS.md](AGENTS.md) (for people and coding
 agents alike) and [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Credits
+
+Uses code from [EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime) by heisthecat31 and
+contributors. The Server host runs [Echo-RS](https://github.com/echo-vrce/Echo-RS) by
+he_is_the_cat. Everyone else is under Settings → Credits.
 
 ## License
 
