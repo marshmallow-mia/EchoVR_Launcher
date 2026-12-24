@@ -337,6 +337,101 @@ impl Default for Config {
     }
 }
 
+/// The Server host's settings up to 0.13 (`servers.json`), when its servers ran nEVR.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OldConfig {
+    servers: Vec<OldServer>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OldServer {
+    port: u16,
+    regions: String,
+    guilds: String,
+    tick_rate: u32,
+}
+
+/// Pure: the settings for Echo-RS that host what the old servers in `text` (`servers.json`)
+/// did: as many, from their lowest port on, for all their regions and guilds. `None` when
+/// there were none.
+fn from_old(text: &str) -> Option<Config> {
+    let old: OldConfig = serde_json::from_str(text).ok()?;
+    let port = old.servers.iter().map(|s| s.port).min()?;
+    let all = |of: fn(&OldServer) -> &str| {
+        let mut out: Vec<String> = Vec::new();
+        for v in old.servers.iter().flat_map(|s| of(s).split(',')) {
+            let v = v.trim().to_string();
+            if !v.is_empty() && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out.join(",")
+    };
+    // One that names no guild hosted for every guild: so does the whole host.
+    let guilds = if old.servers.iter().any(|s| s.guilds.trim().is_empty()) {
+        String::new()
+    } else {
+        all(|s| &s.guilds)
+    };
+    let regions = all(|s| &s.regions);
+    let new = Config {
+        server_count: old.servers.len().min(MAX_SERVERS as usize) as u16,
+        udp_port: port,
+        frame_hz: if old.servers.iter().any(|s| s.tick_rate >= 180) {
+            180
+        } else {
+            120
+        },
+        region: if regions.is_empty() {
+            Config::default().region
+        } else {
+            regions
+        },
+        guilds,
+        ..Config::default()
+    };
+    Some(new.normalized())
+}
+
+/// The old Server host's servers (up to 0.13) end, and what they hosted becomes Rust Server
+/// Host's settings, unless it has its own already. They aren't started: the host signs in
+/// and starts them there. `servers.json` stays, with every server stopped, which is also
+/// how a supervisor of the old launcher that still runs is told to end them.
+pub fn take_over_old() {
+    let old = dir().join("servers.json");
+    let Ok(text) = std::fs::read_to_string(&old) else {
+        return;
+    };
+    if !config_path().is_file() {
+        if let Some(c) = from_old(&text) {
+            match c.save_to(&config_path()) {
+                Ok(()) => tracing::info!("server host: took over the old servers' settings"),
+                Err(e) => tracing::warn!("server host: old settings not taken over: {e:#}"),
+            }
+        }
+    }
+    if let Some(stopped) = all_stopped(&text) {
+        if let Err(e) = std::fs::write(&old, stopped) {
+            tracing::warn!("server host: old servers not stopped: {e}");
+        }
+    }
+}
+
+/// Pure: `servers.json` with every server's `run` off; `None` when none was on.
+fn all_stopped(text: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(text).ok()?;
+    let mut any = false;
+    for s in v.get_mut("servers")?.as_array_mut()? {
+        if s.get("run").and_then(Value::as_bool) == Some(true) {
+            s["run"] = false.into();
+            any = true;
+        }
+    }
+    any.then(|| serde_json::to_string_pretty(&v).ok())?
+}
+
 /// Pure: enforces the two allowed frame rates (`120` Hz or `180` Hz).
 pub fn normalize_frame_hz(hz: u16) -> u16 {
     if hz == 180 {
@@ -1007,5 +1102,30 @@ mod tests {
             redact("ws://h/serverdb?api_key=abc&password=xyz&foo=1"),
             "ws://h/serverdb?api_key=•••&password=•••&foo=1"
         );
+    }
+
+    /// The servers of the old Server host become Echo-RS's: count, first port, regions and
+    /// guilds; nothing starts by itself.
+    #[test]
+    fn takes_over_the_old_servers() {
+        let old = r#"{"version": "", "servers": [
+            {"name": "eu-2", "port": 6801, "run": true, "regions": "euw,uwu", "guilds": "11", "tick_rate": 120},
+            {"name": "eu-1", "port": 6800, "run": false, "regions": "euw", "guilds": "22,11", "tick_rate": 240}
+        ], "account": {"discord_id": "5"}}"#;
+        let c = from_old(old).unwrap();
+        assert_eq!((c.server_count, c.udp_port, c.frame_hz), (2, 6800, 180));
+        assert_eq!((c.region.as_str(), c.guilds.as_str()), ("euw,uwu", "11,22"));
+        assert!(!c.want_running);
+        // One without a guild hosted for all of them.
+        let c =
+            from_old(r#"{"servers": [{"port": 6792, "guilds": "1"}, {"port": 6793}]}"#).unwrap();
+        assert_eq!((c.region.as_str(), c.guilds.as_str()), ("default", ""));
+        assert!(from_old(r#"{"servers": []}"#).is_none());
+
+        let v: Value = serde_json::from_str(&all_stopped(old).unwrap()).unwrap();
+        assert_eq!(v["servers"][0]["run"], false);
+        assert_eq!(v["servers"][0]["port"], 6801);
+        assert_eq!(v["account"]["discord_id"], "5");
+        assert!(all_stopped(&v.to_string()).is_none());
     }
 }

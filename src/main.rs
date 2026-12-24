@@ -57,6 +57,7 @@ fn main() {
     // One-time cleanup of leftover nEVR files from existing installs and launcher storage.
     let mut state = core::launcher::store::LauncherState::load();
     core::launcher::mods::purge_nevr_all_once(&mut state);
+    core::server_host::take_over_old();
     core::launcher::versions::restore_pnsovr(&state);
     core::launcher::self_update::clean_up();
     let result = ui::run();

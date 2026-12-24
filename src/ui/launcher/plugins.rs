@@ -1053,6 +1053,9 @@ fn blocked(d: &Dashboard, p: &Installed) -> Option<String> {
 }
 
 fn blocked_text(name: &str, why: &str) -> String {
+    if why == core::OLD_SERVER_HOST_GONE {
+        return why.into();
+    }
     let why = if why.trim().is_empty() {
         String::new()
     } else {

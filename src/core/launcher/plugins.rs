@@ -23,6 +23,14 @@ pub const CATALOG_URL: &str = "https://release.echovr.de/launcher/plugins.json";
 /// The signed catalogue (`.sig` beside it) launchers since 0.12.4 read first; launchers
 /// before read only [`CATALOG_URL`].
 pub const CATALOG_V2_URL: &str = "https://release.echovr.de/launcher/plugins.v2.json";
+/// The signed catalogue launchers from 0.14 on read first: it lists plugins that need them
+/// (Rust Server Host), which 0.13 would offer from [`CATALOG_V2_URL`] and couldn't run.
+pub const CATALOG_V3_URL: &str = "https://release.echovr.de/launcher/plugins.v3.json";
+
+/// The Server host plugin up to 0.13: it ran nEVR's game servers.
+const OLD_SERVER_HOST: &str = "server-host";
+/// What a player who has it is told.
+pub const OLD_SERVER_HOST_GONE: &str = "The old Server host ran its servers with nEVR, which the launcher no longer uses. Get Rust Server Host from the plugin library: it starts with your ports, regions and guilds. You can remove the old one.";
 /// A plugin's description in its folder.
 pub const DESCRIPTION: &str = "plugin.json";
 /// Where a plugin's settings are kept when its description doesn't say.
@@ -707,8 +715,13 @@ impl PluginCatalog {
         paths::data_dir().join("plugins.json")
     }
 
-    fn cache_v2_path() -> PathBuf {
-        paths::data_dir().join("plugins.v2.json")
+    /// The signed catalogues, the newest format first, and where each is kept.
+    fn signed_sources() -> [(&'static str, PathBuf); 2] {
+        let dir = paths::data_dir();
+        [
+            (CATALOG_V3_URL, dir.join("plugins.v3.json")),
+            (CATALOG_V2_URL, dir.join("plugins.v2.json")),
+        ]
     }
 
     /// The published catalogue (kept), else the last one kept, else the built-in one.
@@ -725,7 +738,19 @@ impl PluginCatalog {
                 },
             )
             .collect();
-        PluginCatalog::load_main().with_devs(devs)
+        PluginCatalog::load_main().with_devs(devs).retired()
+    }
+
+    /// Without the old Server host, which is turned off where it is installed.
+    fn retired(mut self) -> PluginCatalog {
+        self.plugins.retain(|p| p.id != OLD_SERVER_HOST);
+        self.blocked.retain(|b| b.id != OLD_SERVER_HOST);
+        self.blocked.push(Blocked {
+            id: OLD_SERVER_HOST.into(),
+            versions: Vec::new(),
+            reason: OLD_SERVER_HOST_GONE.into(),
+        });
+        self
     }
 
     /// The signed catalogue (kept, its signature beside it), else the last signed one kept;
@@ -734,26 +759,30 @@ impl PluginCatalog {
     /// read (a server that sends no signed one can't swap the list).
     fn load_main() -> PluginCatalog {
         let keys = &crate::core::signing::PLUGIN_KEYS;
-        let v2 = PluginCatalog::cache_v2_path();
-        let sig = v2.with_extension("json.sig");
         let get = crate::core::http::get_text;
-        let fetched = get(CATALOG_V2_URL).and_then(|t| {
-            let s = get(&format!("{CATALOG_V2_URL}.sig"))?;
-            PluginCatalog::parse_signed(&t, &s, keys).map(|c| (c, t, s))
-        });
-        match fetched {
-            Ok((c, text, s)) => {
-                let _ = std::fs::create_dir_all(paths::data_dir());
-                let _ = std::fs::write(&v2, text);
-                let _ = std::fs::write(&sig, s);
-                return c;
+        for (url, kept) in PluginCatalog::signed_sources() {
+            let sig = kept.with_extension("json.sig");
+            let fetched = get(url).and_then(|t| {
+                let s = get(&format!("{url}.sig"))?;
+                PluginCatalog::parse_signed(&t, &s, keys).map(|c| (c, t, s))
+            });
+            match fetched {
+                Ok((c, text, s)) => {
+                    let _ = std::fs::create_dir_all(paths::data_dir());
+                    let _ = std::fs::write(&kept, text);
+                    let _ = std::fs::write(&sig, s);
+                    return c;
+                }
+                Err(e) => tracing::info!("signed plugins catalogue {url} unavailable: {e:#}"),
             }
-            Err(e) => tracing::info!("signed plugins catalogue unavailable: {e:#}"),
-        }
-        if let (Ok(t), Ok(s)) = (std::fs::read_to_string(&v2), std::fs::read_to_string(&sig)) {
-            match PluginCatalog::parse_signed(&t, &s, keys) {
-                Ok(c) => return c,
-                Err(e) => tracing::warn!("the signed plugins catalogue kept: {e:#}"),
+            if let (Ok(t), Ok(s)) = (
+                std::fs::read_to_string(&kept),
+                std::fs::read_to_string(&sig),
+            ) {
+                match PluginCatalog::parse_signed(&t, &s, keys) {
+                    Ok(c) => return c,
+                    Err(e) => tracing::warn!("the signed plugins catalogue kept: {e:#}"),
+                }
             }
         }
         PluginCatalog::load_v1().unsigned()
@@ -1642,16 +1671,37 @@ mod tests {
             .is_empty());
     }
 
+    /// The old Server host isn't offered any more, and is turned off where it is installed.
+    #[test]
+    fn the_old_server_host_is_retired() {
+        let sha = "b".repeat(64);
+        let c = PluginCatalog::parse(&format!(
+            r#"{{"plugins": [
+                {{"id": "server-host", "name": "Server host", "version": "1.1.2", "url": "a.zip", "sha256": "{sha}"}},
+                {{"id": "rust-server-host", "name": "Rust Server Host", "version": "0.1.1", "url": "b.zip", "sha256": "{sha}"}}
+            ]}}"#
+        ))
+        .unwrap()
+        .retired();
+        assert!(c.entry("server-host").is_none());
+        assert!(c.entry("rust-server-host").is_some());
+        assert_eq!(
+            c.blocked_reason("server-host", "1.1.2"),
+            Some(OLD_SERVER_HOST_GONE)
+        );
+        assert_eq!(c.blocked_reason("rust-server-host", "0.1.1"), None);
+    }
+
     /// The files `scripts/sign.py` made for a release (`ECHOVR_RELEASE_DIR`: plugin zips,
-    /// and `plugins.v2.json` with its `.sig`) are signed with the plugins key as this
+    /// and `plugins.v3.json` with its `.sig`) are signed with the plugins key as this
     /// launcher checks: run before uploading them.
     #[test]
     #[ignore = "needs ECHOVR_RELEASE_DIR"]
     fn a_release_is_signed() {
         let dir = PathBuf::from(std::env::var("ECHOVR_RELEASE_DIR").unwrap());
         let keys = &crate::core::signing::PLUGIN_KEYS;
-        let text = std::fs::read_to_string(dir.join("plugins.v2.json")).unwrap();
-        let sig = std::fs::read_to_string(dir.join("plugins.v2.json.sig")).unwrap();
+        let text = std::fs::read_to_string(dir.join("plugins.v3.json")).unwrap();
+        let sig = std::fs::read_to_string(dir.join("plugins.v3.json.sig")).unwrap();
         let c = PluginCatalog::parse_signed(&text, &sig, keys).unwrap();
         let no = AtomicBool::new(false);
         for e in &c.plugins {
