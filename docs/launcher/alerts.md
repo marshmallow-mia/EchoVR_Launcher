@@ -25,7 +25,7 @@ server problem, an urgent update. Since 0.13 the launcher reads it with every ca
 | `title`, `body` | `body` is Discord markdown |
 | `link_url`, `link_label` | Only `https://` on echovr.de, echovrce.com, github.com, discord.gg, discord.com (and their subdomains); any other link is dropped |
 | `starts`, `expires` | RFC 3339, UTC; shown only in between |
-| `dismissible` | Default: true, except for `critical` |
+| `dismissible` | Default when it's missing: true, except for `critical`. `echo-alert` always writes it: true, also for `critical`, unless it's given `--not-dismissible` |
 | `target` | Every condition set must hold; none: everyone |
 
 `target`:
@@ -44,8 +44,8 @@ server problem, an urgent update. Since 0.13 the launcher reads it with every ca
   whole text and the link) and **×** to dismiss it.
 - **warning**: the same in orange, plus one desktop notification (Windows and Linux).
 - **critical**: a card when the launcher starts (and as soon as the alert arrives) that has
-  to be acknowledged with **I've read it**; it comes back at every start until it expires,
-  unless it's dismissible. Plus one desktop notification, also from the tray while the
+  to be acknowledged with **I've read it**, once: it stays away then. One written with
+  `echo-alert add --not-dismissible` comes back at every start until it expires. Plus one desktop notification, also from the tray while the
   window is closed.
 
 Dismissed alerts are kept in `launcher.json` (`alerts_seen`), notified ones in
