@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 
@@ -79,14 +79,47 @@ pub fn connect_succeeded(output: &str) -> bool {
     o.contains("connected to") && !o.contains("cannot") && !o.contains("failed")
 }
 
+/// How long a headset may take to check this computer's key, or its owner to allow it.
+const KEY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether `adb connect` reached the headset, which hasn't accepted this computer's key
+/// yet: it still checks it, or asks its owner ("Allow USB debugging?").
+fn waits_for_key(output: &str) -> bool {
+    output
+        .to_ascii_lowercase()
+        .contains("failed to authenticate")
+}
+
+/// `adb connect`, which answers "failed to authenticate" while the headset still checks the
+/// key: that isn't a no yet, so it is asked again for a while. What adb said last.
+fn dial(addr: &str) -> Result<(), String> {
+    let until = Instant::now() + KEY_TIMEOUT;
+    loop {
+        let said = adb::exec(&["connect", addr]).output;
+        // "already connected" is also said of one that hasn't accepted the key.
+        let waits = waits_for_key(&said)
+            || (connect_succeeded(&said)
+                && adb::exec(&["-s", addr, "get-state"])
+                    .output
+                    .to_ascii_lowercase()
+                    .contains("unauthorized"));
+        if !waits {
+            return match connect_succeeded(&said) {
+                true => Ok(()),
+                false => Err(said.trim().to_string()),
+            };
+        }
+        if Instant::now() >= until {
+            return Err("put it on, accept “Allow USB debugging” in it, then try again.".into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Connects ADB to the Quest at `ip` over the network.
 pub fn connect(ip: Ipv4Addr) -> Result<()> {
-    let r = adb::exec(&["connect", &format!("{ip}:{ADB_PORT}")]);
-    if !connect_succeeded(&r.output) {
-        bail!(
-            "Couldn't reach your Quest at {ip} over the network: {}",
-            r.output.trim()
-        );
+    if let Err(why) = dial(&format!("{ip}:{ADB_PORT}")) {
+        bail!("Couldn't reach your Quest at {ip} over the network: {why}");
     }
     Ok(())
 }
@@ -413,12 +446,8 @@ pub fn merge(
 /// Connects adb to a listed headset that isn't connected yet, at `addr` (`ip:port`), and
 /// returns the serial adb gives it.
 pub fn connect_to(addr: &str) -> Result<String> {
-    let r = adb::exec(&["connect", addr]);
-    if !connect_succeeded(&r.output) {
-        bail!(
-            "Couldn't reach the headset at {addr} over the network: {}",
-            r.output.trim()
-        );
+    if let Err(why) = dial(addr) {
+        bail!("Couldn't reach the headset at {addr} over the network: {why}");
     }
     Ok(addr.to_string())
 }
@@ -462,6 +491,12 @@ mod tests {
         ));
         assert!(!connect_succeeded(
             "cannot connect to 192.168.1.20:5555: No route to host"
+        ));
+        assert!(waits_for_key(
+            "failed to authenticate to 192.168.1.20:5555\n* daemon started successfully"
+        ));
+        assert!(!waits_for_key(
+            "failed to connect to '192.168.1.20:5555': Connection refused"
         ));
     }
 
