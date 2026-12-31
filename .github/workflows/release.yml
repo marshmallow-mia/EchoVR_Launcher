@@ -122,6 +122,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          # The packages only, not windows-start's screenshots.
+          pattern: "{windows,linux}"
           path: pkg
           merge-multiple: true
       - name: SHA256SUMS
