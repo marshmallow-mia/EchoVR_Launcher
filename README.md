@@ -245,7 +245,7 @@ agents alike) and [CONTRIBUTING.md](CONTRIBUTING.md).
 ## Credits
 
 Uses code from [EVR-Runtime](https://github.com/echo-vrce/EVR-Runtime) by heisthecat31 and
-contributors. The Server host runs [Echo-RS](https://github.com/echo-vrce/Echo-RS) by
+contributors. The Server host runs [Echo-RS](https://github.com/echovrce/Echo-RS) by
 he_is_the_cat. Everyone else is under Settings → Credits.
 
 ## License

@@ -218,7 +218,7 @@ fn cmd_plugin(
             "version": version,
             "url": format!("files/{zip_name}"),
             "sha256": sha,
-            "homepage": "https://github.com/echo-vrce/Echo-RS",
+            "homepage": "https://github.com/echovrce/Echo-RS",
             "icon": icon,
             "size": size,
         });

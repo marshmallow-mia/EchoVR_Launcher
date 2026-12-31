@@ -1,5 +1,5 @@
 //! Downloads and updates the standalone `echo-rust-server` binary from
-//! `echo-vrce/Echo-RS` GitHub releases.
+//! `echovrce/Echo-RS` GitHub releases.
 //!
 //! Only `echo-rust-server` (or `echo-rust-server.exe` on Windows) is extracted from the
 //! release zip into `<data>/server-host/bin/`. The standalone `echo-server-launcher` binary
@@ -12,9 +12,16 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-const LATEST_URL: &str = "https://api.github.com/repos/echo-vrce/Echo-RS/releases/latest";
-const DOWNLOAD_PREFIX: &str = "https://github.com/echo-vrce/Echo-RS/releases/download/";
+const LATEST_URL: &str = "https://api.github.com/repos/echovrce/Echo-RS/releases/latest";
+const DOWNLOAD_PREFIX: &str = "https://github.com/echovrce/Echo-RS/releases/download/";
 const MAX_ZIP: u64 = 300 * 1024 * 1024;
+
+/// Whether `url` is a download of an Echo-RS release. GitHub writes the organisation as
+/// `EchoVRCE` in its answers whatever the request said, so capitals don't matter.
+fn is_release_download(url: &str) -> bool {
+    url.get(..DOWNLOAD_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(DOWNLOAD_PREFIX))
+}
 
 /// A release available on GitHub (or a local test zip in debug builds).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +44,7 @@ fn state_path(dir: &Path) -> PathBuf {
     dir.join("update-state.json")
 }
 
-/// The platform-specific release zip asset name on `echo-vrce/Echo-RS`.
+/// The platform-specific release zip asset name on `echovrce/Echo-RS`.
 pub fn asset_name() -> Result<&'static str> {
     if cfg!(windows) {
         Ok("echo-rust-server-windows.zip")
@@ -124,7 +131,7 @@ fn parse_latest_json(text: &str, want_asset: &str) -> Result<Release> {
         .as_str()
         .unwrap_or("")
         .to_string();
-    if !url.starts_with(DOWNLOAD_PREFIX) {
+    if !is_release_download(&url) {
         bail!("Refusing unexpected download address for Echo-RS release");
     }
     let asset_updated_at = asset["updated_at"].as_str().unwrap_or("").to_string();
@@ -178,7 +185,7 @@ pub fn download(rel: &Release, cancel: &AtomicBool) -> Result<PathBuf> {
         std::fs::copy(&rel.url, &dest).context("copy local test zip")?;
         return Ok(dest);
     }
-    if !rel.url.starts_with(DOWNLOAD_PREFIX) {
+    if !is_release_download(&rel.url) {
         bail!("Refusing unexpected download address");
     }
     crate::core::http::download_to(&rel.url, &dest, Some(cancel))
@@ -305,6 +312,21 @@ mod tests {
         assert_eq!(got, vec![super::super::server_exe_name().to_string()]);
     }
 
+    /// GitHub's newest Echo-RS release is one the launcher installs, on every system.
+    #[test]
+    #[ignore = "network"]
+    fn the_newest_release_is_accepted() {
+        let text = crate::core::http::get_text(LATEST_URL).unwrap();
+        for zip in [
+            "echo-rust-server-windows.zip",
+            "echo-rust-server-linux.zip",
+            "echo-rust-server-linux-arm64.zip",
+        ] {
+            let r = parse_latest_json(&text, zip).unwrap();
+            println!("{} {}", r.tag, r.url);
+        }
+    }
+
     #[test]
     fn parses_github_release_and_rejects_untrusted_urls() {
         let ok = r#"{
@@ -313,18 +335,24 @@ mod tests {
                 "name": "echo-rust-server-windows.zip",
                 "updated_at": "2026-11-16T02:47:01Z",
                 "digest": "sha256:baedf25f0fc1c4fdc82daa8eff117dc6e7281df9ccf267a05f4f6ee27d5e471f",
-                "browser_download_url": "https://github.com/echo-vrce/Echo-RS/releases/download/v0.6.3/echo-rust-server-windows.zip"
+                "browser_download_url": "https://github.com/echovrce/Echo-RS/releases/download/v0.6.3/echo-rust-server-windows.zip"
             }]
         }"#;
         let r = parse_latest_json(ok, "echo-rust-server-windows.zip").unwrap();
         assert_eq!(r.tag, "v0.6.3");
         assert_eq!(r.asset_updated_at, "2026-11-16T02:47:01Z");
 
-        let bad = ok.replace(
-            "https://github.com/echo-vrce/Echo-RS/",
+        // GitHub's own spelling of the organisation.
+        let github = ok.replace("/echovrce/Echo-RS/", "/EchoVRCE/Echo-RS/");
+        assert!(parse_latest_json(&github, "echo-rust-server-windows.zip").is_ok());
+
+        for other in [
             "https://evil.example/",
-        );
-        assert!(parse_latest_json(&bad, "echo-rust-server-windows.zip").is_err());
+            "https://github.com/echovrce-fake/Echo-RS/",
+        ] {
+            let bad = ok.replace("https://github.com/echovrce/Echo-RS/", other);
+            assert!(parse_latest_json(&bad, "echo-rust-server-windows.zip").is_err());
+        }
         // No checksum, or not a SHA-256: not installed.
         for d in ["sha1:abc", "sha256:abc", ""] {
             let bad = ok.replace(

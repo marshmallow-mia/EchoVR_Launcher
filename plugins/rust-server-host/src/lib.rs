@@ -1,5 +1,5 @@
 //! Rust Server Host: schema 2 launcher plugin for standalone Echo-RS game servers
-//! (`https://github.com/echo-vrce/Echo-RS`).
+//! (`https://github.com/echovrce/Echo-RS`).
 //!
 //! Tabs:
 //! - Servers: start / drain / stop, Echo-RS download & updates, server count (1–128),
@@ -683,7 +683,7 @@ fn render_servers_tab(c: &mut Kids, s: &S) {
     let live = s.is_live();
 
     if !binary_present {
-        c.warn("Echo-RS server binary isn't downloaded yet. Download the latest release from github.com/echo-vrce/Echo-RS to start hosting.");
+        c.warn("Echo-RS server binary isn't downloaded yet. Download the latest release from github.com/echovrce/Echo-RS to start hosting.");
         c.button(
             button(
                 "download_server",
@@ -738,7 +738,7 @@ fn render_servers_tab(c: &mut Kids, s: &S) {
     let upd_detail = text_at(&s.state, "supervisor.update.detail");
     match upd_kind.as_str() {
         "checking" => {
-            c.muted("Checking github.com/echo-vrce/Echo-RS for updates…");
+            c.muted("Checking github.com/echovrce/Echo-RS for updates…");
         }
         "downloading" => {
             c.text(format!("Downloading Echo-RS {upd_detail}…"), Tone::Warn);
@@ -1537,7 +1537,7 @@ fn render_sidebar(ui: &mut Ui, s: &S) {
     ui.card(
         1,
         "Echo-RS Server",
-        "Downloads and runs standalone echo-rust-server builds from github.com/echo-vrce/Echo-RS.",
+        "Downloads and runs standalone echo-rust-server builds from github.com/echovrce/Echo-RS.",
         |c| {
             if binary_present {
                 let label = if tag.is_empty() {

@@ -104,7 +104,7 @@ pub const CREDITS: &[Credit] = &[
         by: "he_is_the_cat",
         what: "The game server the Server host runs.",
         licence: "MIT, parts Apache-2.0",
-        url: "https://github.com/echo-vrce/Echo-RS",
+        url: "https://github.com/echovrce/Echo-RS",
         credits: "",
     },
     Credit {
