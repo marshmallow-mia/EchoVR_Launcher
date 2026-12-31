@@ -205,6 +205,9 @@ A release, done by a maintainer:
    - `Echo_VR_Launcher-<v>-linux.zip`, `-linux.tar.gz` and `-x86_64.AppImage`
    - `SHA256SUMS`
 
+   It starts the Windows packages on Windows (`scripts/windows-start-test.ps1`) and makes no
+   release files if that fails. Its Rust version is fixed; raise it on purpose only.
+
    The launcher's self-update looks these files up by exactly these names and checks
    them against `SHA256SUMS`. Never rename them or change a zip's layout (one
    `EchoVR_Launcher/` folder).

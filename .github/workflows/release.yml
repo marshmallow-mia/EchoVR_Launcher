@@ -14,13 +14,19 @@ on:
         required: false
         default: ""
 
+# One Rust for both, changed on purpose only: 1.101.0's Windows launcher (0.14.2) crashed as it
+# started. Before raising it, run this workflow: windows-start has to pass.
+env:
+  RUST: "1.100.1"
+
 jobs:
   windows:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST }}
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - name: Tools
@@ -50,11 +56,16 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     container: rust:1-bullseye
+    # The image's own Rust moves on; this one is used instead (see RUST above).
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install "$RUST" --profile minimal && rustc --version && [ "$RUSTUP_TOOLCHAIN" = "$RUST" ]
       - uses: Swatinem/rust-cache@v2
       - name: Tools
         run: apt-get update -qq && apt-get install -y -qq zip
@@ -78,8 +89,33 @@ jobs:
           path: pkg/
           retention-days: 14
 
+  # The packages as players start them, on Windows: rust.yml tests another build (MSVC).
+  windows-start:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: pkg
+      - name: Start it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          scripts/windows-start-test.ps1 "$PWD\pkg" $v "$PWD\shots"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-start
+          path: shots/
+          retention-days: 14
+
   release:
-    needs: [windows, linux]
+    needs: [windows, windows-start, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
